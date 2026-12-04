@@ -57,6 +57,15 @@ def clock(monkeypatch):
     return now
 
 
+def hold_rate_window(monkeypatch) -> None:
+    """The per-IP budget is a fixed 60 s window on the real clock, so a burst of 70 requests can straddle a window
+    boundary and split into two windows that each stay under 60 (more likely on a slow runner). Hold the window."""
+    from atlas import ratelimit
+
+    real = ratelimit.hit
+    monkeypatch.setattr(ratelimit, "hit", lambda *a, **k: real(*a, **{**k, "clock": lambda: 1_900_000_030.0}))
+
+
 def add_game(st, ext: str, title: str, **facts) -> str:
     with st.maker() as s:
         [r] = service.ingest(s, st.ctx, batch("igdb", [{"external_id": ext, "title": title,
@@ -224,7 +233,8 @@ def test_public_read_off_by_default(atlas):
     assert atlas.post("/api/v2/resolve", json={"items": [{"title": "Lowfield"}]}).status_code == 401
 
 
-def test_public_read_opens_the_client_reads_only(tmp_path):
+def test_public_read_opens_the_client_reads_only(tmp_path, monkeypatch):
+    hold_rate_window(monkeypatch)
     app = _make(tmp_path, public_read=True)
     with TestClient(app, base_url=BASE) as c:
         st = app.state.atlas
@@ -429,7 +439,8 @@ def test_one_address_cannot_hold_every_pairing_slot(atlas, clock):
     pair(atlas)
 
 
-def test_pair_is_on_the_anonymous_per_ip_budget(atlas, clock):
+def test_pair_is_on_the_anonymous_per_ip_budget(atlas, clock, monkeypatch):
+    hold_rate_window(monkeypatch)
     codes = []
     for i in range(70):
         clock["t"] += 700  # every pairing expires before the next, so only the IP budget can refuse
