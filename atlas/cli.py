@@ -411,6 +411,38 @@ def cmd_check(args) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_selfcheck(args) -> int:
+    """`atlas selfcheck` (C16 §10.4): recompute the build manifest from the running code and compare it with
+    `atlas/_build.json` (present in a packaged build; absent and skipped in a source checkout). Exit 1 and name
+    both values on a mismatch (a stale `build/lib` copy, a partial install, or a mixed wheel). `--scan` also runs
+    the release gates (`tools/release_gates.py`) over this installation's own `atlas` package, so a container that
+    ships a tracked `build/` directory or a v0 header fails the same way the source tree's CI job does."""
+    from . import build_info
+
+    problems = build_info.check()
+    for problem in problems:
+        print(f"selfcheck: {problem}", file=sys.stderr)
+    manifest = build_info.compute()
+    if args.json:
+        print(json.dumps({"manifest": manifest, "problems": problems}, indent=2))
+    elif not problems:
+        print(f"selfcheck: ok (version {manifest['version']}, wire {manifest['wire']}, commit {manifest['commit']})")
+    code = 1 if problems else 0
+    if args.scan:
+        from pathlib import Path
+
+        try:
+            from tools import release_gates
+        except ImportError:
+            print("selfcheck: --scan needs tools/release_gates.py on the image (not only the wheel)",
+                  file=sys.stderr)
+            return 1
+        root = Path(__file__).resolve().parent.parent
+        if release_gates.run(root):
+            code = 1
+    return code
+
+
 def cmd_import_legacy(args) -> int:
     from .legacy_import import import_legacy
 
@@ -525,6 +557,44 @@ def cmd_scope(args) -> int:
         print(f"projection rebuild pending: {'yes' if scope.pending(session) else 'no'}")
         for name in scope.CEILINGS:
             print(f"records with a {name} ceiling: {counts.get(name, 0)}")
+    return 0
+
+
+def cmd_feed_resume(args) -> int:
+    """`atlas feed resume` (C16 §6.4): lift the feed freeze a backup restore puts on an authority. `--from-node`
+    (repeatable; by default every configured peer) re-inserts the signed tail the followers retain, verbatim;
+    `--confirm-no-follower-ahead` is the operator's statement that no follower pulled above the restored head.
+    Exit 2 when it cannot, 0 when resumed or not frozen."""
+    from . import feed, feed_resume
+
+    settings, maker = _maker()
+    ctx = _ctx(settings, maker)
+    with maker() as session:
+        state = feed.frozen(session)
+        if state is None:
+            print(json.dumps({"frozen": False}))
+            return 0
+        if args.status:
+            print(json.dumps({"frozen": True, **state, "followers": feed_resume.follower_positions(session)}))
+            return 0
+    try:
+        if args.confirm_no_follower_ahead:
+            if args.from_node:
+                print("choose --from-node or --confirm-no-follower-ahead, not both", file=sys.stderr)
+                return 2
+            with maker() as session:
+                result = feed_resume.confirm_no_follower_ahead(session, revoke=args.revoke_follower or [])
+                session.commit()
+        else:
+            if args.revoke_follower:
+                print("--revoke-follower goes with --confirm-no-follower-ahead", file=sys.stderr)
+                return 2
+            srcs = feed_resume.sources(maker, settings, args.from_node, args.token)
+            result = feed_resume.resume_from_nodes(maker, ctx, srcs)
+    except feed_resume.ResumeError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result))
     return 0
 
 
@@ -692,6 +762,11 @@ def main(argv: list[str] | None = None) -> int:
     ck.add_argument("--only", action="append", help="run only this check (repeatable)")
     ck.add_argument("--json", action="store_true", help="machine-readable output")
     ck.set_defaults(fn=cmd_check)
+    sc = sub.add_parser("selfcheck", help="compare this build's running code with its own atlas/_build.json "
+                                          "(C16 §10.4): a stale build/lib copy or a partial install never starts")
+    sc.add_argument("--scan", action="store_true", help="also run the release gates over the installed package")
+    sc.add_argument("--json", action="store_true", help="machine-readable output")
+    sc.set_defaults(fn=cmd_selfcheck)
     md = sub.add_parser("media", help="cached artwork: measure images stored before 0035 (C12), or show counts")
     md.add_argument("action", choices=["backfill", "stats"])
     md.add_argument("--batch", type=int, default=200, help="images per transaction (default 200)")
@@ -729,6 +804,16 @@ def main(argv: list[str] | None = None) -> int:
     intro.add_argument("--batch", type=int, default=500, help="records per transaction (default 500)")
     intro.add_argument("--limit", type=int, help="stop after about this many records (the next run continues)")
     intro.set_defaults(fn=cmd_feed)
+    resume = fda.add_parser("resume", help="lift the signing pause a backup restore puts on an authority (C16 §6.4)")
+    resume.add_argument("--from-node", action="append", metavar="URL_OR_PEER",
+                        help="fetch the signed tail from this node (repeatable; default: every configured peer)")
+    resume.add_argument("--token", help="sync token for a --from-node address that is not a configured peer")
+    resume.add_argument("--confirm-no-follower-ahead", action="store_true",
+                        help="state that no follower ever pulled above the restored head (audited)")
+    resume.add_argument("--revoke-follower", action="append", metavar="TOKEN_ID",
+                        help="with the above: revoke a follower token that is ahead (lost follower)")
+    resume.add_argument("--status", action="store_true", help="show the freeze and the recorded follower positions")
+    resume.set_defaults(fn=cmd_feed_resume)
     dr = sub.add_parser("doctor", help="read-only diagnostics, with explicit repairs")
     dra = dr.add_subparsers(dest="action", required=True)
     dmt = dra.add_parser("media-types", help="records an older release filed as games by mistake (C15 §2.2)")
