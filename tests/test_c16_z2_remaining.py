@@ -255,7 +255,10 @@ def test_upgrade_metric_names_are_documented():
 
 # ---- 5. the Admin -> Peers upgrade banner --------------------------------------------------------------------
 
-def test_admin_peers_shows_the_upgrade_banner_until_complete(tmp_path):
+def test_admin_peers_shows_the_upgrade_banner_until_complete(tmp_path, monkeypatch):
+    # The sync loop starts with the app and steps the journal at once; on a loaded runner that thread can run after
+    # the stage is set to pending below and finish it before the page is read. This test owns the journal's state.
+    monkeypatch.setattr(upgrade, "step", lambda *args, **kwargs: None)
     app = main.create_app(build_settings(database_url=f"sqlite:///{tmp_path}/p.db",
                                          media_dir=str(tmp_path / "media"), media_cache_enabled=False))
     with TestClient(app, base_url="http://localhost:8000", follow_redirects=False) as site:
