@@ -62,7 +62,7 @@ These were reported against running nodes and have no written acceptance criteri
 
 ## Plugins
 
-Open issues are the Discord Activity programme (#28, #33, #36 to #46), the Plex and Emby plugins (#93, #94) and the manual-import epic (#103). None is implemented; none was changed. `Synchronize plugins template` fails on `main` and has failed since October (the template's own test expects an older API version string); it needs a change in the template repository, which was not available here.
+Open issues are the Discord Activity programme (#28, #33, #36 to #46), the Plex and Emby plugins (#93, #94) and the manual-import epic (#103). None is implemented; none was changed. `Synchronize plugins template` fails on `main` and has failed since October (its post-sync template test fails on a version comparison, `1.1.0` against `1.1.11`); I did not investigate further and the template repository was not attached here.
 
 ## Repository settings found
 
