@@ -94,7 +94,13 @@ def _is_atlas_tree(root: Path) -> bool:
 def _wire_snapshot(root: Path):
     """`tools.wire_snapshot`: always this process's own module (there is one `atlas`/`tools` per process), so its
     `compute_schemas()` reflects whatever `atlas.feed_schema`/`atlas.wire` hold right now, monkeypatches included.
-    `root` only ever picks which committed snapshot files the caller compares that against."""
+    `root` only ever picks which committed snapshot files the caller compares that against.
+
+    CI runs this file as a script (`python tools/release_gates.py`), which puts `tools/` rather than the repository
+    root on `sys.path`, so `tools` itself would not import. The repository root is made importable first."""
+    repo = str(Path(__file__).resolve().parent.parent)
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
     import tools.wire_snapshot as mod
 
     return mod
