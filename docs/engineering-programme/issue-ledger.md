@@ -32,7 +32,7 @@ These were reported against running nodes and have no written acceptance criteri
 | Issue | State |
 | --- | --- |
 | #69 HTTP and readiness metrics | Collector extended in #107 and #127. Requested series missing from `atlas/instruments.py`: `atlas_http_disconnects_total`. |
-| #70 federation metrics | Missing: `atlas_federation_transfer_bytes_total`, `atlas_federation_pending_entries`. |
+| #70 federation metrics | Four of the six proposals shipped under their proposed names. `atlas_federation_transfer_bytes_total` shipped as `atlas_federation_received_bytes_total` (incoming only; outgoing is `atlas_http_response_bytes_total` for the changes route). `atlas_federation_pending_entries` is not added: the existing `atlas_sync_parked_entries`, `_quarantined_`, `_waiting_` and `_open_failures` gauges already export the deferred work per origin. Regression tests in `tests/test_metrics_federation.py`. Not met: a numeric cap on `node_id` series (the bound is the pinned list) and a live Prometheus/Grafana check; the PromQL is not parsed by `promtool`. |
 | #71 provider metrics | Missing: `atlas_provider_call_duration_seconds`, `atlas_provider_retries_total`. |
 | #74 database and search pressure | Connection wait and the `contention` transaction outcome added. Not exported, by design: `atlas_index_operations_total` (no search index lifecycle exists) and a `retry` transaction outcome (no database-level retry exists). Not verified: a live Prometheus scrape; the PromQL in the guide is checked for series names only, not parsed by `promtool`. |
 | #72, #73, #75, #76 | Every series named in the issue exists in code. Not checked: the cardinality, partial-failure and documentation bullets one by one, and a live Prometheus scrape. |
