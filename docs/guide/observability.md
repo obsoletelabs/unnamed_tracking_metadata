@@ -112,19 +112,33 @@ Client disconnects are `atlas_http_request_errors_total{class="client_disconnect
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `atlas_provider_calls_total` | counter | `provider`, `operation` = `search fetch achievements achievement_stats`, `outcome` = `ok empty cache_hit negative_cache_hit stale_served error unavailable` | One per **logical** lookup, however it was answered. `unavailable`: held back (circuit open or budget exhausted) with nothing cached |
-| `atlas_provider_cache_requests_total` | counter | `provider`, `result` = `hit negative_hit miss stale` | The provider cache (`ATLAS_PROVIDER_TTL_SECONDS`, `…_NEGATIVE_TTL_SECONDS`). `stale`: an expired row served because the provider failed or was held back |
-| `atlas_provider_requests_total` | counter | `provider`, `outcome` = `ok http_429 http_4xx http_5xx timeout transport invalid_payload` | Upstream HTTP **attempts**, including IGDB's token request; one lookup can make several |
-| `atlas_provider_request_duration_seconds` | histogram (s) | `provider`, `outcome` | Upstream latency, timeouts included. Buckets as for HTTP requests |
+| `atlas_provider_calls_total` | counter | `provider`, `operation` = `search fetch achievements achievement_stats`, `outcome` = `ok empty cache_hit negative_cache_hit stale_served error timeout cancelled unavailable` | One per **logical** lookup, however it was answered. `error` and `timeout` are failures of the upstream (`timeout`: the failing attempt timed out; it was counted as `error` in the first release of this series). `cancelled`: the call was stopped (task cancellation or interrupt) before it finished; it says nothing about the provider and is not a strike against its circuit. `unavailable`: held back (circuit open or budget exhausted) with nothing cached |
+| `atlas_provider_call_duration_seconds` | histogram (s) | `provider`, `outcome` = `ok empty error timeout cancelled` | Wall time of a logical lookup **that went upstream**, covering every attempt it made (IGDB: the token request and the query). Cache answers and held-back calls make no observation, so the quantiles are upstream latency, not a blend with 0 s cache hits. Buckets 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60 |
+| `atlas_provider_cache_requests_total` | counter | `provider`, `result` = `hit negative_hit miss stale` | The provider cache (`ATLAS_PROVIDER_TTL_SECONDS`, `…_NEGATIVE_TTL_SECONDS`). `stale`: an expired row served because the provider failed or was held back. Atlas sends no conditional requests (no `If-None-Match` or `If-Modified-Since`), so there is no 304 or revalidation outcome |
+| `atlas_provider_requests_total` | counter | `provider`, `outcome` = `ok http_429 http_4xx http_5xx timeout transport invalid_payload cancelled error` | Upstream HTTP **attempts**, including IGDB's token request; one lookup can make several. `cancelled`: the attempt was stopped; `error`: any other failure that is not an HTTP result (never counted as `ok`) |
+| `atlas_provider_request_duration_seconds` | histogram (s) | `provider`, `outcome` | Latency of one attempt, timeouts included. Buckets as for HTTP requests |
 | `atlas_provider_backoff_total` | counter | `provider`, `reason` = `circuit_open budget_exhausted circuit_tripped` | Calls this process held back, and the failures that opened the circuit (5 in a row open it for 60 s) |
-| `atlas_provider_rate_limit_remaining` | gauge | `provider` | Only when the provider's last response carried `X-RateLimit-Remaining` or `RateLimit-Remaining`. Absent means unknown, not zero |
-| `atlas_provider_rate_limit_reset_timestamp_seconds` | gauge (Unix s) | `provider` | From `X-RateLimit-Reset` (a Unix time, or seconds when small), `RateLimit-Reset` or `Retry-After` (seconds). Absent when never reported |
+| `atlas_provider_rate_limit_remaining` | gauge | `provider` | The value of the last response that carried `X-RateLimit-Remaining` or `RateLimit-Remaining` (a whole number). Absent means unknown, not zero, and so does any other header form |
+| `atlas_provider_rate_limit_reset_timestamp_seconds` | gauge (Unix s) | `provider` | Absolute Unix time at which the provider said the window resets. Read from `X-RateLimit-Reset` (a value above 10^9 is taken as a Unix time, a smaller one as seconds from now), `RateLimit-Reset` (same rule) or, when neither is present, `Retry-After` in seconds (the HTTP-date form is not read). Absent when never reported |
 
 Atlas does **not retry** provider calls: a failure is answered from the stale cache when there is one, otherwise it
-fails, and repeated failures open the circuit. That is why there is no retry counter; `atlas_provider_backoff_total`
-shows the backoff decisions instead. Steam, RAWG and IGDB do not document quota headers today, so the quota gauges stay
-absent for them unless an upstream starts sending them. `provider` values are the configured provider names (at most
-16; any further one is folded into `other`). `atlas_provider_failures_total` is kept for compatibility.
+fails, and repeated failures open the circuit. That is why there is no `atlas_provider_retries_total`;
+`atlas_provider_backoff_total` records the backoff decisions instead, and a new retry loop would need its own counter
+with a bounded reason. `provider` values are the configured provider names (at most 16; any further one is folded into
+`other`). `atlas_provider_failures_total` is kept for compatibility and still counts every failed upstream lookup,
+timeouts included.
+
+*Logical lookup versus attempt.* A lookup is what a caller asked for; an attempt is one HTTP request made to answer it.
+Use `atlas_provider_calls_total` for "did the caller get an answer" and `atlas_provider_requests_total` for "what did
+the provider return". They differ when the cache answers (no attempt), when a provider needs a token first (two
+attempts) and when a call is held back (no attempt).
+
+*Quota gauges.* Atlas only reads these headers; it never computes a quota and gives providers no default. The
+adapters do not require them, and this guide does not claim which upstream sends them: that was not checked against
+the live providers. The gauges are set from the last response that carried the header, so they are "as of the last
+call", not live: after the reset time has passed the number is out of date until the next request. Alert on them
+together with the reset time (see `AtlasProviderQuotaLow`). With several workers the gauge takes the lowest remaining
+and the latest reset of the workers that are alive. A provider that sends nothing has no series.
 
 **Federation (#70)**
 
@@ -603,13 +617,15 @@ sum by (result) (rate(atlas_federation_entries_total{result=~"retained|applied|d
 histogram_quantile(0.95, sum by (le, stage) (rate(atlas_federation_batch_duration_seconds_bucket[30m])))
 sum(rate(atlas_federation_received_bytes_total[15m]))
 
-# Providers: logical lookups by outcome, upstream p95, cache hit ratio, calls held back, quota left
+# Providers: lookups by outcome, p95 (lookup, then single attempt), timeout share, cache hit ratio, calls held back, quota left
 sum by (provider, outcome) (rate(atlas_provider_calls_total[15m]))
+histogram_quantile(0.95, sum by (le, provider) (rate(atlas_provider_call_duration_seconds_bucket{outcome=~"ok|empty"}[15m])))
 histogram_quantile(0.95, sum by (le, provider) (rate(atlas_provider_request_duration_seconds_bucket[15m])))
+sum by (provider) (rate(atlas_provider_calls_total{outcome="timeout"}[15m])) / sum by (provider) (rate(atlas_provider_calls_total{outcome!~"cache_hit|negative_cache_hit|unavailable"}[15m]))
 sum by (provider) (rate(atlas_provider_cache_requests_total{result=~"hit|negative_hit"}[1h]))
   / sum by (provider) (rate(atlas_provider_cache_requests_total[1h]))
 sum by (provider, reason) (increase(atlas_provider_backoff_total[1h]))
-min by (provider) (atlas_provider_rate_limit_remaining)
+min by (provider) (atlas_provider_rate_limit_remaining)  # as of the last call: see the quota note above
 
 # Catalogue: share of live games with each field, review backlog, enrichment outcomes
 # (every instance reports the same rows, so the ratio is right however many are summed)
@@ -662,10 +678,11 @@ groups:
         expr: (sum by (instance) (rate(atlas_federation_batches_total{outcome=~"ok|empty"}[30m])) == 0) and on (instance) (sum by (instance) (rate(atlas_federation_batches_total[30m])) > 0)
         for: 30m
       - alert: AtlasProviderFailing
-        expr: sum by (instance, provider) (rate(atlas_provider_calls_total{outcome=~"error|unavailable"}[15m])) / sum by (instance, provider) (rate(atlas_provider_calls_total[15m])) > 0.2
+        expr: sum by (instance, provider) (rate(atlas_provider_calls_total{outcome=~"error|timeout|unavailable"}[15m])) / sum by (instance, provider) (rate(atlas_provider_calls_total{outcome!="cancelled"}[15m])) > 0.2
         for: 15m
       - alert: AtlasProviderQuotaLow
-        expr: atlas_provider_rate_limit_remaining < 10
+        # the gauge is as of the last response: ignore it once the provider's own reset time has passed
+        expr: (atlas_provider_rate_limit_remaining < 10) unless on (instance, provider) (atlas_provider_rate_limit_reset_timestamp_seconds <= time())
         for: 5m
       - alert: AtlasDatabaseContention
         expr: sum by (instance) (rate(atlas_database_errors_total{class=~"lock_timeout|deadlock|serialization"}[5m])) > 0.1
@@ -710,9 +727,9 @@ An operations dashboard over the same series (import it next to the service over
     {"id": 3, "type": "timeseries", "title": "Provider lookups by outcome", "gridPos": {"x": 0, "y": 7, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
      "targets": [{"expr": "sum by (provider, outcome) (rate(atlas_provider_calls_total[15m]))", "legendFormat": "{{provider}} {{outcome}}", "datasource": "${DS_PROMETHEUS}"}]},
-    {"id": 4, "type": "timeseries", "title": "Provider upstream p95 (s)", "gridPos": {"x": 12, "y": 7, "w": 12, "h": 7},
+    {"id": 4, "type": "timeseries", "title": "Provider lookup p95 (s, lookups that went upstream)", "gridPos": {"x": 12, "y": 7, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
-     "targets": [{"expr": "histogram_quantile(0.95, sum by (le, provider) (rate(atlas_provider_request_duration_seconds_bucket[15m])))", "legendFormat": "{{provider}}", "datasource": "${DS_PROMETHEUS}"}]},
+     "targets": [{"expr": "histogram_quantile(0.95, sum by (le, provider) (rate(atlas_provider_call_duration_seconds_bucket{outcome=~\"ok|empty\"}[15m])))", "legendFormat": "{{provider}}", "datasource": "${DS_PROMETHEUS}"}]},
     {"id": 5, "type": "table", "title": "Catalogue coverage (games)", "gridPos": {"x": 0, "y": 14, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
      "targets": [{"expr": "max by (field, state) (atlas_catalog_field_coverage{media_type=\"game\"})", "instant": true, "format": "table", "datasource": "${DS_PROMETHEUS}"}]},
