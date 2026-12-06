@@ -53,9 +53,17 @@ def _one(session: Session, ctx: Ctx, source: str, item: dict[str, Any], media_ty
     return result.canonical_id
 
 
+# The merge keeps the newest observation's value (atlas/merge.py `_rank`: class, field preference, trust, then stamp =
+# `source_updated_at`, else the observed time). The duplicate entry is the OLDER record, so the merged survivor keeps
+# its own title and provider id. Both are explicit (epoch seconds), so the outcome does not depend on the wall clock
+# or on the order the seed ingests them.
+SURVIVOR_UPDATED_AT = 1_748_736_000  # 2025-06-01T00:00:00Z
+DUPLICATE_UPDATED_AT = 1_704_067_200  # 2024-01-01T00:00:00Z
+
 GAMES: dict[str, dict[str, Any]] = {
     "lanternfall": {
         "external_id": "LF-1001", "title": "Lanternfall", "release_date": "2019-03-14",
+        "source_updated_at": SURVIVOR_UPDATED_AT,
         "provider_ids": {GAMES_NS: "LF-1001"},
         "facts": {"developer": "Glowmoth Studio", "publisher": "Harbour Lights Interactive",
                   "description": "A short synthetic puzzle game for the Atlas client fixtures.",
@@ -69,7 +77,7 @@ GAMES: dict[str, dict[str, Any]] = {
         "facts": {"developer": "Stillwater Labs", "genres": ["Simulation"]},
         "ext": {"release": {"first": {"date": "2023", "precision": "year"}}}},
     "lanternfall-duplicate": {
-        "external_id": "LF-1001-DUP", "title": "Lanternfall (duplicate entry)",
+        "external_id": "LF-1001-DUP", "title": "Lanternfall (duplicate entry)", "source_updated_at": DUPLICATE_UPDATED_AT,
         "facts": {"developer": "Glowmoth Studio"}},
 }
 
