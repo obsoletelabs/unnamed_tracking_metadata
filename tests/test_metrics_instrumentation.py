@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import smtplib
+import sqlite3
 import threading
 from datetime import timedelta
 from types import SimpleNamespace
@@ -12,7 +13,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import QueuePool, StaticPool
 
 from atlas import (
     auth,
@@ -432,6 +437,102 @@ def test_search_is_timed_by_mode_and_counts_results_never_the_query(session, ctx
     zero_bucket = instruments.search_results.value(mode="title")[0][0]
     assert zero_bucket == 1  # le="0": one zero-result search
     assert "hades" not in json.dumps(REGISTRY.snapshot()).lower()
+
+
+def _sqlite_engine(tmp_path, name="c.db", **pool):
+    """A file database made by `make_engine` (the real transaction handling) and instrumented, with a short
+    busy_timeout so contention shows up in tens of milliseconds instead of five seconds."""
+    url = f"sqlite:///{tmp_path}/{name}"
+    engine = create_engine(url, **pool) if pool else db.make_engine(url)
+    event.listen(engine, "connect", lambda conn, _: conn.execute("PRAGMA busy_timeout=50"))
+    db.instrument(engine)
+    return engine
+
+
+def test_connection_wait_is_timed_per_acquisition_and_pool_timeouts_are_their_own_outcome(tmp_path):
+    engine = _sqlite_engine(tmp_path, poolclass=QueuePool, pool_size=1, max_overflow=0, pool_timeout=0.3)
+    with engine.connect():  # a free slot: acquired at once
+        pass
+    assert count(instruments.db_connection_wait, outcome="ok") == 1
+    held = engine.connect()
+    threading.Timer(0.15, held.close).start()  # the slot frees up after about 150 ms
+    with engine.connect():
+        pass
+    waited = instruments.db_connection_wait.value(outcome="ok")
+    assert waited[2] == 3 and waited[1] >= 0.15  # `held`, then the one that waited for it to let go
+    held = engine.connect()
+    try:
+        with pytest.raises(PoolTimeout):
+            engine.connect()
+    finally:
+        held.close()
+    assert count(instruments.db_connection_wait, outcome="timeout") == 1
+    assert instruments.db_connection_wait.value(outcome="timeout")[1] >= 0.3
+
+
+def test_connection_wait_is_absent_where_the_pool_has_nothing_to_wait_for(tmp_path):
+    engine = create_engine("sqlite://", poolclass=StaticPool)  # in-memory: one shared connection, no queue
+    db.instrument(engine)
+    with engine.connect() as c:
+        c.execute(text("SELECT 1"))
+    assert series(instruments.db_connection_wait) == {}  # unavailable, not a stream of zeros
+    assert count(instruments.db_query, operation="select", outcome="ok") >= 1  # the rest is still measured
+
+
+def test_a_transaction_rolled_back_after_lock_contention_counts_as_contention_not_rollback(tmp_path):
+    engine = _sqlite_engine(tmp_path)
+    with engine.begin() as c:
+        c.execute(text("CREATE TABLE t (id INTEGER PRIMARY KEY)"))
+    holder = sqlite3.connect(f"{tmp_path}/c.db", isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")  # another writer holds SQLite's single write lock
+    before_errors = count(instruments.db_errors, **{"class": "lock_timeout"})
+    try:
+        with sessionmaker(engine)() as s:
+            s.execute(text("INSERT INTO t VALUES (1)"))  # BEGIN IMMEDIATE waits busy_timeout, then fails
+            pytest.fail("the write lock was free")
+    except OperationalError:
+        pass
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert count(instruments.db_transactions, outcome="contention") == 1
+    assert count(instruments.db_transactions, outcome="rollback") == 0
+    assert count(instruments.db_errors, **{"class": "lock_timeout"}) == before_errors + 1
+    with engine.begin() as c:  # the flag does not leak into the pooled connection's next transaction
+        c.execute(text("INSERT INTO t VALUES (2)"))
+    with sessionmaker(engine)() as s:
+        s.execute(text("SELECT 1"))
+        s.rollback()
+    assert count(instruments.db_transactions, outcome="commit") >= 2
+    assert count(instruments.db_transactions, outcome="rollback") == 1  # a plain rollback is still a rollback
+    assert count(instruments.db_transactions, outcome="contention") == 1
+
+
+def test_a_contention_error_inside_a_savepoint_that_is_then_committed_is_not_counted(tmp_path):
+    engine = _sqlite_engine(tmp_path)
+    with engine.begin() as c:
+        c.execute(text("CREATE TABLE t (id INTEGER PRIMARY KEY)"))
+        c.execute(text("INSERT INTO t VALUES (1)"))
+    with engine.connect() as c:
+        c.execute(text("SELECT 1"))
+        nested = c.begin_nested()
+        with pytest.raises(IntegrityError):
+            c.execute(text("INSERT INTO t VALUES (1)"))
+        nested.rollback()
+        c.commit()
+    assert count(instruments.db_transactions, outcome="contention") == 0
+    assert count(instruments.db_transactions, outcome="rollback") == 0
+
+
+def test_no_database_series_carries_sql_or_table_names(tmp_path):
+    engine = _sqlite_engine(tmp_path)
+    with engine.begin() as c:
+        c.execute(text("CREATE TABLE secret_table (id INTEGER PRIMARY KEY)"))
+        c.execute(text("SELECT * FROM secret_table WHERE id = 7")).all()
+    dump = json.dumps(REGISTRY.snapshot())
+    assert "secret_table" not in dump and "c.db" not in dump
+    for family in (instruments.db_connection_wait, instruments.db_query, instruments.db_transactions):
+        assert all(len(key) <= 2 for key, _ in family.snapshot()["series"])
 
 
 # ---- background work, mail and recovery (#75) ---------------------------------------------------------------

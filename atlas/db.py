@@ -268,6 +268,8 @@ def downgrade(url: str, revision: str, settings: Any = None) -> None:
 # ---- metrics (#74) -----------------------------------------------------------------------------------------
 
 _STARTS = "atlas_query_starts"
+_CONTENDED = "atlas_tx_contended"  # pooled connection's `info`: a contention error hit the open transaction
+_CONTENTION = ("lock_timeout", "deadlock", "serialization")
 _INSTRUMENTED: weakref.WeakSet[Engine] = weakref.WeakSet()
 _OPERATIONS = {"select": "select", "with": "select", "insert": "insert", "update": "update", "delete": "delete"}
 
@@ -328,15 +330,51 @@ def instrument(engine: Engine) -> None:
         if starts:
             instruments.db_query.observe(time.perf_counter() - starts.pop(),
                                          operation=_operation(context.statement or ""), outcome="error")
-        instruments.db_errors.inc(**{"class": error_class(context.sqlalchemy_exception or context.original_exception)})
+        kind = error_class(context.sqlalchemy_exception or context.original_exception)
+        instruments.db_errors.inc(**{"class": kind})
+        if kind in _CONTENTION and conn is not None:
+            conn.info[_CONTENDED] = True  # counted when the transaction ends, and only if it rolls back
 
     @event.listens_for(engine, "commit")
     def _commit(conn):
+        conn.info.pop(_CONTENDED, None)  # the failed statement sat in a savepoint that was rolled back
         instruments.db_transactions.inc(outcome="commit")
 
     @event.listens_for(engine, "rollback")
     def _rollback(conn):
-        instruments.db_transactions.inc(outcome="rollback")
+        instruments.db_transactions.inc(outcome="contention" if conn.info.pop(_CONTENDED, False) else "rollback")
+
+    if pool_status(engine) is not None:  # a queue pool: acquisition can wait. Other pools have nothing to time.
+        _time_acquisition(engine)
+
+
+def _time_acquisition(engine: Engine) -> None:
+    """Time `Engine.raw_connection()`, which every `Connection` and `Session` goes through to take a connection from
+    the pool. SQLAlchemy has no event before a checkout (only after), so the engine's own method is wrapped, once,
+    on this instance; dialect and pool class are untouched and no lock is added."""
+    import time
+
+    from sqlalchemy import exc as sa_exc
+
+    from . import instruments
+
+    acquire = engine.raw_connection
+
+    def raw_connection():
+        start = time.perf_counter()
+        outcome = "ok"
+        try:
+            return acquire()
+        except sa_exc.TimeoutError:
+            outcome = "timeout"
+            raise
+        except BaseException:
+            outcome = "error"
+            raise
+        finally:
+            instruments.db_connection_wait.observe(time.perf_counter() - start, outcome=outcome)
+
+    engine.raw_connection = raw_connection  # type: ignore[method-assign]
 
 
 def pool_status(engine: Engine) -> dict[str, int] | None:
