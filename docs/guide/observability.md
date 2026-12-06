@@ -108,6 +108,20 @@ line. Counters reset when the process restarts (unless `ATLAS_METRICS_DIR` is se
 
 Client disconnects are `atlas_http_request_errors_total{class="client_disconnect"}` (and status `499`), never a 500.
 
+Why there is no `atlas_http_disconnects_total`: the issue proposed one, but a disconnect is already one of the
+mutually exclusive classes of `atlas_http_request_errors_total`. A second counter for the same event would
+double-count it in any `sum` over the error classes, so the class is the disconnect series. A response the client
+abandoned part-way keeps the status it was already sent (usually 200) and its sent bytes; the request is still one
+`client_disconnect`. Status `499` appears only when the client left before any response was started.
+
+Unavailable is not zero. When the `readiness` collector cannot run (`atlas_collector_success{collector="readiness"}`
+is 0), `atlas_ready`, `atlas_ready_check` and `atlas_schema_state` are **absent** from that scrape; only a measured
+failing check is `0`. Alert on `atlas_ready == 0` for "not ready" and on `atlas_collector_success == 0` for "could not
+tell". A cached collector (`catalog`, `media_storage`) that fails to refresh is not cached: the next scrape tries
+again, so a persistently failing refresh costs one attempt per scrape (visible as
+`atlas_collector_refresh_duration_seconds{outcome="error"}`), and a scrape that arrives while another refreshes is
+served the previous result (or, with none yet, that collector is reported unavailable).
+
 **Providers (#71)**
 
 | Metric | Type | Labels | Meaning |
@@ -289,7 +303,7 @@ Request, provider and every other process-recorded counter above are **per proce
   private directory the workers share (same host, writable by Atlas only). Each worker writes its counters and histograms
   there every 5 seconds and on every scrape; whichever worker answers `/metrics` sums them all. Counters stay monotonic
   across worker restarts: a worker silent for 120 s is folded into `retired.json` instead of dropped.
-  `atlas_http_requests_in_flight` and the provider quota gauges count live workers only. `atlas_metrics_workers` shows
+  `atlas_http_requests_in_flight` and the provider quota gauges count live workers only (each other worker's value is as of its last snapshot, at most 5 s old; a worker that stopped or was killed contributes nothing, so a restart never leaves a stuck in-flight value). `atlas_metrics_workers` shows
   how many are live. The directory holds only metric names, the bounded label values above and numbers. A worker's
   last 5 seconds of counts can be lost if it is killed without shutting down.
 
