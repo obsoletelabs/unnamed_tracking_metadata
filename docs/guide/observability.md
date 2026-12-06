@@ -171,6 +171,53 @@ These counters carry **no peer or origin label**: per-peer state stays in the ex
 trust decision; observed heads remain unsigned hints, and `ok` pulls with zero lag still do not prove an unreachable
 authority has nothing newer.
 
+*What was proposed in #70 and where it is.* The issue's six proposals map as follows. `atlas_federation_transfer_bytes_total`
+shipped as `atlas_federation_received_bytes_total`, because only the incoming direction is measured by the pulling
+node (the name says so; it is not a total of both directions). The outgoing direction is the serving node's
+`atlas_http_response_bytes_total{route="/api/v2/sync/changes"}`: there is no second counter for it. There is **no**
+`atlas_federation_pending_entries`: the sync engine retains deferred work only as `sync_failure` rows, which the
+`atlas_sync_*` gauges already export per origin (a second gauge would repeat them). Use
+`atlas_sync_parked_entries` (needs a newer release), `atlas_sync_quarantined_entries` (failed, retried),
+`atlas_sync_waiting_entries` (waiting for a game this node does not hold yet) and `atlas_sync_open_failures`
+(waiting plus quarantined, against the bound that pauses applying).
+
+*Semantics.*
+
+* One `atlas_federation_batches_total` increment per call of a pull (a page), whatever way it ends, including a cancelled
+  one (`error`). A failed pull and its retry are two increments. `empty` is a page with nothing new, not a failure.
+* `outcome` classes: `untrusted` and `verification_failed` both come with a `reason` on
+  `atlas_federation_verification_failures_total`; `refused` is counted there as `protocol`; `rewound` as `rewind`;
+  `fork` as `fork`. `timeout`, `transport_error`, `http_error` and `error` are not verification failures: they say nothing
+  about the peer's signed history, and nothing was verified or applied.
+* `atlas_federation_entries_total` is recorded **only for a page that committed**. A page refused halfway (a bad
+  signature on entry 7) rolled back, so it adds nothing there and shows only as its batch outcome and reason.
+  `received = retained + duplicate`; `duplicate` is an identical entry the node already held (two pulls racing for the
+  same page), it is not applied twice and it is not a fork (a changed retained entry is `fork`). `applied`, `noop`,
+  `parked`, `quarantined` and `waiting` count what applying did, per entry, in feed order; entries behind a parked one are
+  not tried and so are in none of them until the backlog is released.
+* `atlas_federation_batch_duration_seconds` has buckets 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900 s. `fetch` is
+  observed when a pull got past negotiation (including one that then found the backlog full and made no changes request);
+  a pull refused, failed in transport or answered with an error status before that has no observation. `verify` and `apply`
+  are observed only for pages that committed.
+* **Unavailable is absent.** A node that federates with nobody exports no `atlas_federation_*` series and no per-origin
+  `atlas_sync_*` series, not zeros. Disabled metrics (`ATLAS_METRICS_ENABLED` off) record nothing and change nothing a pull does.
+* **Reset and aggregation.** The five families are process counters: they restart at zero with the worker and `rate()` /
+  `increase()` handle it. With `ATLAS_METRICS_DIR` the workers on a host are summed; across replicas use `sum by (...)`.
+  Sums are meaningful because every pull is made by exactly one process; `atlas_sync_*` and `atlas_peer_*` gauges come from the
+  database, so across replicas use `max by (node_id)`, not `sum`. A restart loses no authority state (cursor, retained
+  entries, verified head and trust are in the database): the first pull afterwards is `empty`, not re-applied.
+* **Labels.** `follow`, `outcome`, `stage`, `result`, `request` and `reason` are fixed enums (above); a failed pull never
+  puts an exception text, URL, token or origin id into one. The five families have at most 24 + 3 + 8 + 2 + 9 series
+  per process. The per-origin gauges carry `node_id` for origins this node pins (`ATLAS_TRUSTED_KEYS` or a configured
+  peer) or already holds verified entries or a cursor for; an origin answering with a key nobody pinned is `untrusted`,
+  gets no cursor, no head and no series (`tests/test_metrics_federation.py`). There is no numeric cap on the number of
+  pinned origins in code: the bound is the length of that configured list, so keep it small.
+* **Unsigned hints stay separate.** `atlas_sync_upstream_head{head="observed"}` is what the origin or relay *claimed*, from
+  an unsigned field; `verified` and `applied` are what this node checked and ran. `atlas_peer_lag_entries` compares the
+  claim with the cursor. A relay that stays silent about newer entries, or an origin that is offline, shows lag 0 and
+  `ok`/`empty` pulls from what it still serves: zero lag is not evidence that nothing newer exists elsewhere. Do not alert
+  on "caught up" alone, and do not read these counters as a freshness or recovery guarantee.
+
 **Catalogue quality (#72)** — *collector `catalog`, cached for `ATLAS_METRICS_CACHE_SECONDS` (default 300 s)*
 
 | Metric | Type | Labels | Meaning |
@@ -630,6 +677,11 @@ sum by (reason) (increase(atlas_federation_verification_failures_total[1h]))
 sum by (result) (rate(atlas_federation_entries_total{result=~"retained|applied|duplicate"}[15m]))
 histogram_quantile(0.95, sum by (le, stage) (rate(atlas_federation_batch_duration_seconds_bucket[30m])))
 sum(rate(atlas_federation_received_bytes_total[15m]))
+# Federation: share of pulls that failed for a transport reason versus a verification reason, replays, open work per origin
+sum(rate(atlas_federation_batches_total{outcome=~"timeout|transport_error|http_error"}[15m])) / sum(rate(atlas_federation_batches_total[15m]))
+sum(rate(atlas_federation_entries_total{result="duplicate"}[1h])) / sum(rate(atlas_federation_entries_total{result="received"}[1h]))
+max by (node_id) (atlas_sync_open_failures)
+max by (node_id) (atlas_sync_upstream_head{head="observed"} - on (node_id) atlas_sync_upstream_head{head="applied"})
 
 # Providers: lookups by outcome, p95 (lookup, then single attempt), timeout share, cache hit ratio, calls held back, quota left
 sum by (provider, outcome) (rate(atlas_provider_calls_total[15m]))
