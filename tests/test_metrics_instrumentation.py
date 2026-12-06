@@ -53,6 +53,22 @@ def recording():
     metrics.enable(was)
 
 
+#: The loops `create_app` starts with the app. Each writes to the app's SQLite file as soon as it starts.
+BACKGROUND_LOOPS = ("_housekeeping", "_cache_media", "_mailer", "_sync_loop", "_group_loop", "_link_loop")
+
+
+@pytest.fixture(autouse=True)
+def no_background_writers(monkeypatch):
+    """No test here exercises the app's background loops, but every `TestClient(app)` starts them, and they write
+    (housekeeping purges, the startup replay, the mail purge) to the same SQLite file as the request under test.
+    SQLite has one writer: when one of them holds the write lock past `busy_timeout` (5 s, e.g. a commit stalled on a
+    loaded runner) the request's rate-limit write fails with "database is locked" (seen on CI: the scrape in
+    `test_a_failing_cached_collector_is_isolated`). The request and the test own the database; the loops are
+    covered by their own tests."""
+    for name in BACKGROUND_LOOPS:
+        monkeypatch.setattr(main, name, lambda *args, **kwargs: None)
+
+
 def series(family) -> dict[tuple[str, ...], object]:
     return {tuple(k): v for k, v in family.snapshot()["series"]}
 
