@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import smtplib
@@ -134,7 +135,87 @@ def test_provider_timeouts_circuit_and_budget_are_distinguished(session):
         f.lookup(session, "steam", external_id="999")
     assert count(instruments.provider_calls, provider="steam", operation="fetch", outcome="unavailable") == 1
     assert count(instruments.provider_backoff, provider="steam", reason="circuit_open") == 1
-    assert count(instruments.provider_calls, provider="steam", operation="fetch", outcome="error") == 5
+    assert count(instruments.provider_calls, provider="steam", operation="fetch", outcome="timeout") == 5
+    assert count(instruments.provider_calls, provider="steam", operation="fetch", outcome="error") == 0
+    assert count(instruments.provider_call_duration, provider="steam", outcome="timeout") == 5
+    assert f.failure_counts() == {"steam": 5}  # the existing failure counter is unchanged by the split
+
+
+def test_logical_call_latency_covers_every_attempt_but_not_cache_answers(session):
+    """IGDB makes a token request and then the query: two attempts, one logical call, one latency observation."""
+    calls: list[str] = []
+    s = build_settings(provider_ttl_seconds=60, igdb_client_id="i", igdb_client_secret="s")
+    f = Fetcher(s, build_registry(s), make_client(calls))
+    f.lookup(session, "igdb", query="portal")
+    f.lookup(session, "igdb", query="portal")  # fresh cache: no upstream, so no latency to observe
+    assert count(instruments.provider_requests, provider="igdb", outcome="ok") == len(calls) == 2
+    assert count(instruments.provider_calls, provider="igdb", operation="search", outcome="ok") == 1
+    assert count(instruments.provider_calls, provider="igdb", operation="search", outcome="cache_hit") == 1
+    assert count(instruments.provider_call_duration, provider="igdb", outcome="ok") == 1
+    assert instruments.provider_call_duration.value(provider="igdb", outcome="ok")[1] > 0
+    assert not [k for k in series(instruments.provider_call_duration) if k[1] == "cache_hit"]
+
+
+@pytest.mark.parametrize("raised, outcome", [(asyncio.CancelledError(), "cancelled"), (KeyboardInterrupt(), "cancelled"),
+                                             (RuntimeError("boom"), "error")])
+def test_cancelled_and_unexpected_failures_are_never_counted_as_ok_or_as_a_strike(session, raised, outcome):
+    def handler(request):
+        raise raised
+
+    s = build_settings()
+    f = Fetcher(s, build_registry(s), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(type(raised)):
+        f.lookup(session, "steam", external_id="620")
+    assert count(instruments.provider_requests, provider="steam", outcome=outcome) == 1
+    assert count(instruments.provider_requests, provider="steam", outcome="ok") == 0
+    assert count(instruments.provider_request_duration, provider="steam", outcome=outcome) == 1
+    assert count(instruments.provider_calls, provider="steam", operation="fetch", outcome=outcome) == 1
+    assert count(instruments.provider_call_duration, provider="steam", outcome=outcome) == 1
+    assert f.failure_counts() == {}  # a stopped call says nothing about the provider's health
+    assert session.get(ProviderCache, ("steam", "fetch:620")) is None
+
+
+def test_a_cancelled_secondary_lookup_is_cancelled_too(session):
+    """Secondary lookups (`_cached_call`: achievements, stats, cross-references) swallow provider failures, but a
+    cancellation must still get through."""
+    def handler(request):
+        raise asyncio.CancelledError()
+
+    s = build_settings()
+    f = Fetcher(s, build_registry(s), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(asyncio.CancelledError):
+        f.achievement_stats(session, "steam", "620")
+    assert count(instruments.provider_calls, provider="steam", operation="achievement_stats",
+                 outcome="cancelled") == 1
+    assert count(instruments.provider_calls, provider="steam", operation="achievement_stats", outcome="ok") == 0
+    assert count(instruments.provider_call_duration, provider="steam", outcome="cancelled") == 1
+
+
+def test_a_timed_out_secondary_lookup_is_a_timeout(session):
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    s = build_settings()
+    f = Fetcher(s, build_registry(s), httpx.Client(transport=httpx.MockTransport(slow)))
+    assert f.achievement_stats(session, "steam", "620") == {}
+    assert count(instruments.provider_calls, provider="steam", operation="achievement_stats", outcome="timeout") == 1
+    assert count(instruments.provider_call_duration, provider="steam", outcome="timeout") == 1
+
+
+def test_held_back_calls_make_no_upstream_latency_observation(session):
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    s = build_settings()
+    f = Fetcher(s, build_registry(s), httpx.Client(transport=httpx.MockTransport(slow)))
+    for i in range(5):
+        with pytest.raises(ProviderError):
+            f.lookup(session, "steam", external_id=str(100 + i))
+    with pytest.raises(ProviderError, match="circuit open"):
+        f.lookup(session, "steam", external_id="999")
+    assert count(instruments.provider_call_duration, provider="steam", outcome="unavailable") == 0
+    assert sum(count(instruments.provider_call_duration, provider="steam", outcome=o)
+               for o in instruments.PROVIDER_CALL_DURATION_OUTCOMES) == 5
 
 
 def test_quota_gauges_come_only_from_headers_the_provider_sent(session):
@@ -154,6 +235,27 @@ def test_quota_gauges_come_only_from_headers_the_provider_sent(session):
     assert count(instruments.provider_calls, provider="steam", operation="search", outcome="empty") == 1
     # never invented: a provider that never reported a quota has no series at all (unknown, not zero)
     assert all(k[0] == "steam" for k in series(instruments.provider_quota_remaining))
+
+
+@pytest.mark.parametrize("headers, remaining, reset", [
+    ({"RateLimit-Remaining": "7", "RateLimit-Reset": "30"}, 7, 1_000_030),  # IETF draft: seconds from now
+    ({"X-RateLimit-Remaining": "0"}, 0, None),  # a reported zero is a real zero, and a missing reset stays absent
+    ({"Retry-After": "120"}, None, 1_000_120),  # the only thing a 429 may say: when to come back
+    ({"X-RateLimit-Remaining": "lots", "X-RateLimit-Reset": "soon", "Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"},
+     None, None),  # unparseable values are unknown, never zero
+    ({}, None, None),
+])
+def test_quota_header_forms_are_read_only_when_they_parse(session, monkeypatch, headers, remaining, reset):
+    monkeypatch.setattr("atlas.providers.base.time.time", lambda: 1_000_000.0)
+
+    s = build_settings()
+    f = Fetcher(s, build_registry(s), httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"1": {"success": False}}, headers=headers))))
+    f.lookup(session, "steam", external_id="1")
+    got_remaining = {k[0]: v for k, v in series(instruments.provider_quota_remaining).items()}
+    got_reset = {k[0]: v for k, v in series(instruments.provider_quota_reset).items()}
+    assert got_remaining == ({} if remaining is None else {"steam": remaining})
+    assert got_reset == ({} if reset is None else {"steam": reset})
 
 
 def test_provider_errors_never_put_a_url_or_query_in_a_label(session):

@@ -20,6 +20,8 @@ from .vocab import MEDIA_ERRORS
 
 #: Configured provider names kept as label values (a node configures a handful; later ones fold into `other`).
 PROVIDER_CAP = 16
+#: A logical lookup can span several 10 s attempts (a token request, then the query), so the buckets run past 10 s.
+PROVIDER_CALL_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60)
 
 # ---- scrape (#69) -------------------------------------------------------------------------------------------
 COLLECTOR_NAMES = ("readiness", "feed", "upgrade", "outbox", "peers", "sync_upstreams", "providers", "backup",
@@ -31,11 +33,24 @@ collector_refresh = REGISTRY.histogram(
 
 # ---- providers (#71) ----------------------------------------------------------------------------------------
 PROVIDER_OPERATIONS = ("search", "fetch", "achievements", "achievement_stats")
+#: Terminal outcome of one logical lookup. `timeout` and `cancelled` are split out of `error`; `cancelled` is a call
+#: that was stopped (task cancellation, interrupt) before it finished and says nothing about the provider's health.
+PROVIDER_CALL_OUTCOMES = ("ok", "empty", "cache_hit", "negative_cache_hit", "stale_served", "error", "timeout",
+                          "cancelled", "unavailable")
+#: Outcomes a lookup that actually went upstream can end with (cache answers and held-back calls make no request).
+PROVIDER_CALL_DURATION_OUTCOMES = ("ok", "empty", "error", "timeout", "cancelled")
+PROVIDER_REQUEST_OUTCOMES = ("ok", "http_429", "http_4xx", "http_5xx", "timeout", "transport", "invalid_payload",
+                             "cancelled", "error")
 provider_calls = REGISTRY.counter(
     "atlas_provider_calls_total",
     "Logical provider lookups by terminal outcome (one per lookup, however it was answered)",
-    {"provider": PROVIDER_CAP, "operation": PROVIDER_OPERATIONS,
-     "outcome": ("ok", "empty", "cache_hit", "negative_cache_hit", "stale_served", "error", "unavailable")})
+    {"provider": PROVIDER_CAP, "operation": PROVIDER_OPERATIONS, "outcome": PROVIDER_CALL_OUTCOMES})
+provider_call_duration = REGISTRY.histogram(
+    "atlas_provider_call_duration_seconds",
+    "Wall time of a logical lookup that went upstream (every attempt it made, token request included), by outcome; "
+    "answers from the cache and calls held back make no observation",
+    {"provider": PROVIDER_CAP, "outcome": PROVIDER_CALL_DURATION_OUTCOMES},
+    PROVIDER_CALL_BUCKETS)
 provider_cache = REGISTRY.counter(
     "atlas_provider_cache_requests_total",
     "Provider cache lookups: hit (fresh), negative_hit (fresh 'no such record'), miss, stale (expired row served "
@@ -49,13 +64,10 @@ provider_backoff = REGISTRY.counter(
 provider_requests = REGISTRY.counter(
     "atlas_provider_requests_total",
     "Upstream HTTP requests (attempts, including token requests) by outcome class",
-    {"provider": PROVIDER_CAP,
-     "outcome": ("ok", "http_429", "http_4xx", "http_5xx", "timeout", "transport", "invalid_payload")})
+    {"provider": PROVIDER_CAP, "outcome": PROVIDER_REQUEST_OUTCOMES})
 provider_request_duration = REGISTRY.histogram(
     "atlas_provider_request_duration_seconds", "Upstream HTTP request duration by outcome class",
-    {"provider": PROVIDER_CAP,
-     "outcome": ("ok", "http_429", "http_4xx", "http_5xx", "timeout", "transport", "invalid_payload")},
-    LATENCY_BUCKETS)
+    {"provider": PROVIDER_CAP, "outcome": PROVIDER_REQUEST_OUTCOMES}, LATENCY_BUCKETS)
 provider_quota_remaining = REGISTRY.gauge(
     "atlas_provider_rate_limit_remaining",
     "Requests left in the provider's window as its last response reported (X-RateLimit-Remaining / "

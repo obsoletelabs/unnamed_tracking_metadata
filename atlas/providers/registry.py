@@ -28,6 +28,17 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
 _SAFE_LINK_ID = re.compile(r"^[A-Za-z0-9_.-]{1,100}(/[A-Za-z0-9_.-]{1,100})?\Z")  # itch ids are `user/game`
 
 
+def _failure_outcome(exc: ProviderError) -> str:
+    """How a failed logical lookup is reported: `timeout` when the failing attempt timed out, otherwise `error`."""
+    return "timeout" if exc.upstream_outcome == "timeout" else "error"
+
+
+def _observe_call(provider: str, outcome: str, started: float) -> None:
+    """Record the wall time of a lookup that went upstream. `outcome` is empty when no request was made."""
+    if outcome:
+        m.provider_call_duration.observe(time.monotonic() - started, provider=provider, outcome=outcome)
+
+
 def build_registry(settings: Settings) -> dict[str, Provider]:
     reg: dict[str, Provider] = {}
     if settings.steam_enabled:
@@ -131,12 +142,15 @@ class Fetcher:
         return session.get(ProviderCache, (provider, key))
 
     def _call(self, session: Session, p: Provider, kind: str, arg: str) -> list[ProviderResult] | None:
-        outcome = "error"
+        outcome = "cancelled"  # what is left when something that is not an Exception (a cancellation) escapes
         try:
             results, outcome = self._call_inner(session, p, kind, arg)
             return results
         except ProviderError as exc:
-            outcome = "unavailable" if getattr(exc, "held_back", False) else "error"
+            outcome = "unavailable" if getattr(exc, "held_back", False) else _failure_outcome(exc)
+            raise
+        except Exception:
+            outcome = "error"
             raise
         finally:
             m.provider_calls.inc(provider=p.name, operation=kind, outcome=outcome)
@@ -174,6 +188,7 @@ class Fetcher:
                 return stale, "stale_served"
             raise self._held_back(p, "budget_exhausted", f"{p.name} request budget exhausted; retry shortly")
         token = CURRENT_PROVIDER.set(p.name)
+        started, spent = time.monotonic(), "cancelled"
         try:
             self._count(session, p)
             if kind == "search":
@@ -181,8 +196,11 @@ class Fetcher:
             else:
                 one = p.fetch(self.client, arg)
                 results = [one] if one else []
+            spent = "ok" if results else "empty"
         except ProviderError as exc:
+            spent = _failure_outcome(exc)
             if getattr(exc, "held_back", False):  # the adapter's own pacing said "not now": not an upstream failure
+                spent = ""  # no request was made, so there is no latency to record
                 m.provider_backoff.inc(provider=p.name, reason="budget_exhausted")
                 if stale is not None:
                     m.provider_cache.inc(provider=p.name, result="stale")
@@ -199,8 +217,12 @@ class Fetcher:
                 m.provider_cache.inc(provider=p.name, result="stale")
                 return stale, "stale_served"
             raise
+        except Exception:
+            spent = "error"
+            raise
         finally:
             CURRENT_PROVIDER.reset(token)
+            _observe_call(p.name, spent, started)
         b.failures = 0
         ttl = self.settings.provider_ttl_seconds if results else self.settings.provider_negative_ttl_seconds
         payload: list[dict[str, Any]] = [r.__dict__ for r in results]
@@ -256,15 +278,18 @@ class Fetcher:
         fn = getattr(p, method, None)
         if p is None or fn is None or not (provider_obj is not None or _SAFE_ID.match(str(external_id))):
             return empty
-        outcome = "error"
+        outcome = "cancelled"  # what is left when something that is not an Exception (a cancellation) escapes
         try:
-            data, outcome = self._cached_call_inner(session, p, fn, key, empty, call)
+            data, outcome = self._cached_call_inner(session, p, method, fn, key, empty, call)
             return data
+        except Exception:
+            outcome = "error"
+            raise
         finally:
             m.provider_calls.inc(provider=p.name, operation=method, outcome=outcome)
 
-    def _cached_call_inner(self, session: Session, p: Provider, fn: Any, key: str, empty: Any, call: Any
-                           ) -> tuple[Any, str]:
+    def _cached_call_inner(self, session: Session, p: Provider, method: str, fn: Any, key: str, empty: Any,
+                           call: Any) -> tuple[Any, str]:
         row = self._cached(session, p.name, key)
         if row is not None and row.expires_at.replace(tzinfo=now().tzinfo) > now():
             m.provider_cache.inc(provider=p.name, result="negative_hit" if row.negative else "hit")
@@ -280,19 +305,26 @@ class Fetcher:
                 return row.payload, "stale_served"  # type: ignore[union-attr]
             return empty, "unavailable"
         token = CURRENT_PROVIDER.set(p.name)
+        started, spent = time.monotonic(), "cancelled"
         try:
             self._count(session, p)
             data = call(p, fn)
-        except ProviderError:
+            spent = "ok" if data else "empty"
+        except ProviderError as exc:
+            spent = failed = _failure_outcome(exc)
             with self._lock:
                 self._failure_counts[p.name] = self._failure_counts.get(p.name, 0) + 1
             b.failures += 1
             if usable:
                 m.provider_cache.inc(provider=p.name, result="stale")
                 return row.payload, "stale_served"  # type: ignore[union-attr]
-            return empty, "error"
+            return empty, failed
+        except Exception:
+            spent = "error"
+            raise
         finally:
             CURRENT_PROVIDER.reset(token)
+            _observe_call(p.name, spent, started)
         b.failures = 0
         ttl = self.settings.provider_ttl_seconds if data else self.settings.provider_negative_ttl_seconds
         if row is None:

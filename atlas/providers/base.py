@@ -16,7 +16,10 @@ from .. import dates
 
 
 class ProviderError(Exception):
-    """Upstream failure (network, 5xx, bad payload)."""
+    """Upstream failure (network, 5xx, bad payload). `upstream_outcome` is the attempt's outcome class (see
+    `_outcome`), set where the failure was seen; it classifies the logical call in the metrics and is never shown."""
+
+    upstream_outcome: str | None = None
 
 
 @dataclass
@@ -197,13 +200,17 @@ def _record_quota(provider: str, headers: Any) -> None:
 def _outcome(exc: BaseException | None, status: int | None) -> str:
     if exc is None:
         return "ok"
+    if not isinstance(exc, Exception):
+        return "cancelled"  # CancelledError, KeyboardInterrupt, GeneratorExit: the call was stopped, not answered
     if isinstance(exc, httpx.TimeoutException):
         return "timeout"
     if isinstance(exc, httpx.HTTPStatusError) and status is not None:
         return "http_429" if status == 429 else "http_5xx" if status >= 500 else "http_4xx"
     if isinstance(exc, ValueError):
         return "invalid_payload"
-    return "transport"
+    if isinstance(exc, httpx.HTTPError):
+        return "transport"
+    return "error"  # anything else (a bug, an invalid URL): never counted as a success
 
 
 def get_json(client: httpx.Client, method: str, url: str, **kw: Any) -> Any:
@@ -229,11 +236,20 @@ def get_response(client: httpx.Client, method: str, url: str, *, allow: tuple[in
         return resp
     except httpx.HTTPStatusError as exc:
         failure = exc
-        raise ProviderError(f"{redact_urls(url)}: HTTP {exc.response.status_code}") from None
+        raise _failed(f"{redact_urls(url)}: HTTP {exc.response.status_code}", exc, status) from None
     except (httpx.HTTPError, ValueError) as exc:
         failure = exc
-        raise ProviderError(redact_urls(f"{url}: {type(exc).__name__}: {exc}")) from None
+        raise _failed(redact_urls(f"{url}: {type(exc).__name__}: {exc}"), exc, status) from None
+    except BaseException as exc:  # not an upstream answer: counted as cancelled or error, never as `ok`
+        failure = exc
+        raise
     finally:
         outcome = _outcome(failure, status)
         provider_requests.inc(provider=provider, outcome=outcome)
         provider_request_duration.observe(time.monotonic() - started, provider=provider, outcome=outcome)
+
+
+def _failed(message: str, exc: BaseException, status: int | None) -> ProviderError:
+    err = ProviderError(message)
+    err.upstream_outcome = _outcome(exc, status)
+    return err
