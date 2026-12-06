@@ -31,7 +31,7 @@
           ],
           "media_type": "game",
           "provider_ids": {
-            "fixturegames": "LF-1001-DUP"
+            "fixturegames": "LF-1001"
           },
           "publisher": "Harbour Lights Interactive",
           "redirected_from": null,
@@ -63,7 +63,7 @@
           "sources": [
             "fixturegames"
           ],
-          "title": "Lanternfall (duplicate entry)",
+          "title": "Lanternfall",
           "unmerged": [],
           "updated_at": "2026-01-01T00:00:00+00:00",
           "version": 5
@@ -93,7 +93,7 @@
           ],
           "media_type": "game",
           "provider_ids": {
-            "fixturegames": "LF-1001-DUP"
+            "fixturegames": "LF-1001"
           },
           "publisher": "Harbour Lights Interactive",
           "redirected_from": "atlas:01kdvdna84000000000000000t",
@@ -125,7 +125,7 @@
           "sources": [
             "fixturegames"
           ],
-          "title": "Lanternfall (duplicate entry)",
+          "title": "Lanternfall",
           "unmerged": [],
           "updated_at": "2026-01-01T00:00:00+00:00",
           "version": 5

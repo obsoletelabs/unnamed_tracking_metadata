@@ -21,7 +21,7 @@
       ],
       "media_type": "game",
       "provider_ids": {
-        "fixturegames": "LF-1001-DUP"
+        "fixturegames": "LF-1001"
       },
       "publisher": "Harbour Lights Interactive",
       "redirected_from": null,
@@ -30,7 +30,7 @@
       "sources": [
         "fixturegames"
       ],
-      "title": "Lanternfall (duplicate entry)",
+      "title": "Lanternfall",
       "updated_at": "2026-01-01T00:00:00+00:00",
       "version": 5
     }
