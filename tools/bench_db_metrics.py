@@ -51,7 +51,7 @@ def seed(maker, ctx, records: int) -> None:
 
 
 def workload(maker) -> int:
-    """40 catalogue reads, each in its own session as a request would be. Returns how many records came back."""
+    """A fixed run of catalogue reads, each in its own session as a request would be. Returns how many records came back."""
     got = 0
     with maker() as s:
         ids: list[str] = []
