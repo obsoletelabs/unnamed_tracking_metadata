@@ -254,3 +254,42 @@ def test_a_record_of_the_longest_media_type_key_is_stored(pg):
         s.commit()
         assert s.get(Canonical, r.canonical_id).media_type == key
 
+
+
+def test_connection_wait_and_lock_contention_are_measured_on_postgresql(pg_url):
+    """#74: the queue pool's acquisition time, and a transaction rolled back after a lock timeout, on real PostgreSQL
+    (SQLSTATE 55P03 -> `lock_timeout`)."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import sessionmaker
+
+    from atlas import instruments, metrics
+    from atlas.metrics import REGISTRY
+
+    was = metrics.ENABLED
+    metrics.enable()
+    REGISTRY.reset()
+    engine = create_engine(pg_url, pool_size=2, max_overflow=0, pool_pre_ping=True)
+    try:
+        db.instrument(engine)
+        with engine.begin() as c:
+            c.exec_driver_sql("DROP TABLE IF EXISTS t74; CREATE TABLE t74 (id int PRIMARY KEY); INSERT INTO t74 VALUES (1)")
+        assert instruments.db_connection_wait.value(outcome="ok")[2] >= 1  # a queue pool: acquisition is timed
+        holder = engine.connect()
+        holder.exec_driver_sql("UPDATE t74 SET id = 1 WHERE id = 1")  # row lock held by an open transaction
+        try:
+            with sessionmaker(engine)() as s, pytest.raises(OperationalError):
+                s.execute(text("SET LOCAL lock_timeout = '100ms'"))
+                s.execute(text("UPDATE t74 SET id = 1 WHERE id = 1"))
+        finally:
+            holder.rollback()
+            holder.close()
+        assert instruments.db_errors.value(**{"class": "lock_timeout"}) == 1
+        assert instruments.db_transactions.value(outcome="contention") == 1
+        assert instruments.db_transactions.value(outcome="commit") >= 1
+    finally:
+        with engine.begin() as c:
+            c.exec_driver_sql("DROP TABLE IF EXISTS t74")
+        engine.dispose()
+        REGISTRY.reset()
+        metrics.enable(was)

@@ -162,7 +162,16 @@ db_query = REGISTRY.histogram(
     "atlas_database_query_duration_seconds", "Statement execution time by statement class (never SQL text)",
     {"operation": DB_OPERATIONS, "outcome": ("ok", "error")}, DB_BUCKETS)
 db_transactions = REGISTRY.counter(
-    "atlas_database_transactions_total", "Transactions ended, by outcome", {"outcome": ("commit", "rollback")})
+    "atlas_database_transactions_total",
+    "Transactions ended, by outcome (contention: rolled back after a lock_timeout, deadlock or serialization error)",
+    {"outcome": ("commit", "rollback", "contention")})
+#: Pool acquisition goes up to the pool's own timeout (30 s by default), so the buckets run past DB_BUCKETS.
+DB_WAIT_BUCKETS = (*DB_BUCKETS, 30)
+db_connection_wait = REGISTRY.histogram(
+    "atlas_database_connection_wait_seconds",
+    "Time to acquire a connection from this process's queue pool (waiting for a free slot, pre-ping, connecting a "
+    "new one); absent for pools without a queue",
+    {"outcome": ("ok", "timeout", "error")}, DB_WAIT_BUCKETS)
 DB_ERRORS = ("lock_timeout", "deadlock", "serialization", "connection", "integrity", "other")
 db_errors = REGISTRY.counter(
     "atlas_database_errors_total", "Statement errors by class (contention: lock_timeout, deadlock, serialization)",

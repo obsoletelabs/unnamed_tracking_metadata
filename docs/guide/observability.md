@@ -187,18 +187,50 @@ storage budget setting, so no budget series is exported.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `atlas_database_query_duration_seconds` | histogram (s) | `operation` = `select insert update delete other`, `outcome` = `ok error` | Statement execution time from the first SQL keyword only (never SQL text or values). Buckets 0.0005 … 5 |
-| `atlas_database_transactions_total` | counter | `outcome` = `commit rollback` | Transactions ended (savepoints are not counted) |
+| `atlas_database_connection_wait_seconds` | histogram (s) | `outcome` = `ok timeout error` | Time to acquire a connection from this process's queue pool: waiting for a free slot, the pre-ping and, for a new connection, connecting. `timeout`: the pool's own timeout (30 s by default) ran out. Buckets 0.0005 … 30. **Absent** for a pool without a queue (see below) |
+| `atlas_database_transactions_total` | counter | `outcome` = `commit rollback contention` | Transactions ended (savepoints are not counted). `contention`: rolled back after a `lock_timeout`, `deadlock` or `serialization` error (it is then not also counted as `rollback`). A contention error inside a savepoint that the caller recovers from, and then commits, is `commit` |
 | `atlas_database_errors_total` | counter | `class` = `lock_timeout deadlock serialization connection integrity other` | Statement errors. SQLite's `database is locked` is `lock_timeout`; PostgreSQL classes come from SQLSTATE (40P01, 40001, 55P03/57014, 08xxx) |
 | `atlas_database_pool_connections` | gauge (collector) | `state` = `checked_out idle overflow` | The SQLAlchemy queue pool of **this process**; absent for a pool without such numbers |
 | `atlas_database_pool_size` | gauge (collector) | none | Configured pool size |
 | `atlas_search_duration_seconds` | histogram (s) | `mode` = `title filter browse`, `outcome` = `ok invalid error` | Catalogue search (`/api/v2/games`, the site search): `title` with a title query, `filter` with release-date filters only, `browse` with neither |
 | `atlas_search_results` | histogram (records) | `mode` | Records returned per page; buckets 0, 1, 5, 10, 25, 50, 100 (`le="0"` counts zero-result searches) |
 
-Connection **wait** time is not measured: SQLAlchemy has no event before a pool checkout, and timing it would mean
-replacing the pool. Watch `atlas_database_pool_connections{state="checked_out"}` against `atlas_database_pool_size`
-instead. There is no search index lifecycle (search runs on indexed columns), so there is no index-operation counter.
-Measured overhead: see the pull request for this change (a representative catalogue workload; the per-statement cost is
-two `perf_counter()` calls and one histogram update).
+Connection wait, per database:
+
+- **PostgreSQL**: the pool is SQLAlchemy's `QueuePool` (`pool_size` 5, `max_overflow` 10, `pool_timeout` 30 s by default).
+  Every `Connection` and `Session` takes its connection through `Engine.raw_connection()`, which is timed. When all
+  slots are in use the time is the queueing; otherwise it is the pre-ping round trip (and a connect when the pool
+  opens a new connection). A rising p95 with `atlas_database_pool_connections{state="checked_out"}` at the pool size
+  is saturation; a rising p95 with idle connections is a slow database or network.
+- **SQLite** (a file database): SQLAlchemy uses a `QueuePool` too, so the same series is exported. There is no
+  server to connect to, so it is nearly always microseconds, and a value above that is pool queueing. **Waiting for
+  SQLite's single writer lock is not connection wait**: that shows up as `atlas_database_errors_total{class="lock_timeout"}`
+  and `atlas_database_transactions_total{outcome="contention"}` once `busy_timeout` (5 s) is exceeded, and as the
+  `insert`/`update` tail of `atlas_database_query_duration_seconds` before that.
+- **An in-memory SQLite database** (`sqlite://`, tests) has one shared connection and no queue: the series is absent.
+
+The series is also absent when metrics are off. Absence means "not measured here", never zero. Because SQLAlchemy has
+no event before a checkout, the engine's `raw_connection` is wrapped once per instrumented engine (the pool class and
+the dialect are untouched, and no lock is added); an application that gets a connection straight from
+`engine.pool.connect()` bypasses it.
+
+There is **no `retry` transaction outcome**: Atlas has no database-level retry loop (a failed transaction surfaces
+as an error, and the caller or the client repeats the request), so there is nothing to count, and the issue's
+proposal is not met there. There is also no search index lifecycle (search runs on indexed columns of the catalogue
+tables, with no full-text or external index to build or rebuild), so **`atlas_index_operations_total` is not
+exported**; it would be added with an index feature, not before.
+
+Reset behaviour and aggregation: these are process counters like every family in this guide. They restart at zero
+when a worker starts (use `rate()`/`increase()`, which handle resets) and are summed over workers on a host when
+`ATLAS_METRICS_DIR` is set; across replicas, sum in Prometheus. Pool occupancy (`atlas_database_pool_*`) is per
+process (per scrape of that worker's pool), so on several workers use the per-instance value, not a sum, for
+saturation.
+
+Instrumentation cost: the statement hooks add two `perf_counter()` calls and one histogram update (a dictionary
+update under a lock, about 1 us measured) per statement, and the pool timer one more pair per connection
+acquisition; nothing is added when metrics are disabled. `python -m tools.bench_db_metrics` measures it on a
+catalogue workload (title searches, release-date filters, browse pages and record details against a seeded
+catalogue): see the pull request that added it for the numbers on a given machine.
 
 **Background work, mail and recovery (#75)**
 
@@ -595,6 +627,9 @@ max(atlas_media_storage_bytes)
 # Database and search: statement p95 by class, contention, search p95 and the zero-result share
 histogram_quantile(0.95, sum by (le, operation) (rate(atlas_database_query_duration_seconds_bucket[5m])))
 sum by (class) (rate(atlas_database_errors_total{class=~"lock_timeout|deadlock|serialization"}[5m]))
+histogram_quantile(0.95, sum by (le, instance) (rate(atlas_database_connection_wait_seconds_bucket[5m])))
+sum by (instance) (rate(atlas_database_connection_wait_seconds_count{outcome="timeout"}[5m]))
+sum(rate(atlas_database_transactions_total{outcome="contention"}[5m])) / sum(rate(atlas_database_transactions_total[5m]))
 histogram_quantile(0.95, sum by (le, mode) (rate(atlas_search_duration_seconds_bucket{outcome="ok"}[5m])))
 sum(rate(atlas_search_results_bucket{le="0"}[1h])) / sum(rate(atlas_search_results_count[1h]))
 
@@ -635,6 +670,11 @@ groups:
       - alert: AtlasDatabaseContention
         expr: sum by (instance) (rate(atlas_database_errors_total{class=~"lock_timeout|deadlock|serialization"}[5m])) > 0.1
         for: 10m
+      - alert: AtlasDatabasePoolWaiting
+        expr: histogram_quantile(0.95, sum by (le, instance) (rate(atlas_database_connection_wait_seconds_bucket[5m]))) > 0.25
+        for: 10m
+        annotations:
+          description: "Requests wait for a database connection (pool saturated or the database slow to answer); compare atlas_database_pool_connections. Absent data means the pool has no queue, not that all is well."
       - alert: AtlasSearchSlow
         expr: histogram_quantile(0.95, sum by (le, instance) (rate(atlas_search_duration_seconds_bucket{outcome="ok"}[10m]))) > 1
         for: 15m
@@ -679,10 +719,11 @@ An operations dashboard over the same series (import it next to the service over
     {"id": 6, "type": "timeseries", "title": "Media fetch failures", "gridPos": {"x": 12, "y": 14, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
      "targets": [{"expr": "sum by (outcome) (rate(atlas_media_operations_total{operation=\"fetch\",outcome!=\"ok\"}[1h]))", "legendFormat": "{{outcome}}", "datasource": "${DS_PROMETHEUS}"}]},
-    {"id": 7, "type": "timeseries", "title": "Statement and search p95 (s)", "gridPos": {"x": 0, "y": 21, "w": 12, "h": 7},
+    {"id": 7, "type": "timeseries", "title": "Statement, search and connection-wait p95 (s)", "gridPos": {"x": 0, "y": 21, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
      "targets": [{"expr": "histogram_quantile(0.95, sum by (le, operation) (rate(atlas_database_query_duration_seconds_bucket[5m])))", "legendFormat": "db {{operation}}", "datasource": "${DS_PROMETHEUS}"},
-                 {"expr": "histogram_quantile(0.95, sum by (le, mode) (rate(atlas_search_duration_seconds_bucket{outcome=\"ok\"}[5m])))", "legendFormat": "search {{mode}}", "datasource": "${DS_PROMETHEUS}"}]},
+                 {"expr": "histogram_quantile(0.95, sum by (le, mode) (rate(atlas_search_duration_seconds_bucket{outcome=\"ok\"}[5m])))", "legendFormat": "search {{mode}}", "datasource": "${DS_PROMETHEUS}"},
+                 {"expr": "histogram_quantile(0.95, sum by (le) (rate(atlas_database_connection_wait_seconds_bucket[5m])))", "legendFormat": "connection wait", "datasource": "${DS_PROMETHEUS}"}]},
     {"id": 8, "type": "timeseries", "title": "Background failures and mail backlog age", "gridPos": {"x": 12, "y": 21, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
      "targets": [{"expr": "sum by (operation) (increase(atlas_background_operations_total{outcome=\"error\"}[1h]))", "legendFormat": "{{operation}}", "datasource": "${DS_PROMETHEUS}"},

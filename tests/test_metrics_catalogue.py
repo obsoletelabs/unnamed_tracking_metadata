@@ -53,6 +53,44 @@ def test_every_family_is_documented_typed_and_named_by_convention():
         assert family.help and "\n" not in family.help
 
 
+def test_database_and_search_series_exist_with_their_documented_labels_and_buckets():
+    """#74: the names, label enums and bucket ranges the guide promises (a rename must change both)."""
+    fam = REGISTRY.families
+    assert fam["atlas_database_connection_wait_seconds"].labels == {"outcome": ("ok", "timeout", "error")}
+    assert fam["atlas_database_connection_wait_seconds"].buckets[0] == 0.0005
+    assert fam["atlas_database_connection_wait_seconds"].buckets[-1] == 30
+    assert fam["atlas_database_transactions_total"].labels == {"outcome": ("commit", "rollback", "contention")}
+    assert set(fam["atlas_database_query_duration_seconds"].labels) == {"operation", "outcome"}
+    assert set(fam["atlas_search_duration_seconds"].labels) == {"mode", "outcome"}
+    assert set(fam["atlas_search_results"].labels) == {"mode"}
+    assert "atlas_index_operations_total" not in fam  # no index lifecycle exists: absent, not a zero counter
+    for label in ("outcome", "contention", "`ok timeout error`", "`commit rollback contention`"):
+        assert label in DOC
+
+
+def test_every_atlas_series_in_the_guides_queries_alerts_and_dashboards_exists():
+    """A query over a renamed or never-implemented series would silently return no data."""
+    sources = "".join((ROOT / "atlas" / f).read_text(encoding="utf-8")
+                      for f in ("observability.py", "catalog_metrics.py"))
+    groups = (ROOT / "docs" / "guide" / "node-groups.md").read_text(encoding="utf-8")
+    known = set(re.findall(r"# TYPE (atlas_[a-z0-9_]+)", sources + groups)) | set(REGISTRY.families)
+    known |= set(re.findall(r'"(atlas_http_[a-z0-9_]+)"', sources))  # the HTTP families the request middleware keeps
+    known |= {f"{n}{suffix}" for n in list(known) if n.endswith("_seconds") for suffix in ("_bucket", "_sum", "_count")}
+    known |= {f"{n}{suffix}" for n, f in REGISTRY.families.items() if f.kind == "histogram"
+              for suffix in ("_bucket", "_sum", "_count")}
+    blocks = re.findall(r"```(?:promql|yaml|json)\n(.*?)```", DOC, re.S)
+    assert blocks
+    used = {name for block in blocks for name in re.findall(r"\b(atlas_[a-z0-9_]+)\b", block)}
+    missing = sorted(n for n in used if n not in known)
+    assert not missing, missing
+    assert {"atlas_database_connection_wait_seconds_bucket", "atlas_search_duration_seconds_bucket"} <= used
+
+
+def test_the_dashboards_in_the_guide_are_valid_json():
+    for block in re.findall(r"```json\n(.*?)```", DOC, re.S):
+        assert json.loads(block)["panels"]
+
+
 def test_collector_series_are_documented_too():
     """Series rendered at scrape time (not in the registry) are named in the guide as well."""
     sources = "".join((ROOT / "atlas" / f).read_text(encoding="utf-8")

@@ -34,7 +34,7 @@ These were reported against running nodes and have no written acceptance criteri
 | #69 HTTP and readiness metrics | Collector extended in #107 and #127. Requested series missing from `atlas/instruments.py`: `atlas_http_disconnects_total`. |
 | #70 federation metrics | Missing: `atlas_federation_transfer_bytes_total`, `atlas_federation_pending_entries`. |
 | #71 provider metrics | Missing: `atlas_provider_call_duration_seconds`, `atlas_provider_retries_total`. |
-| #74 database and search pressure | Missing: `atlas_database_connection_wait_seconds`, `atlas_index_operations_total`. |
+| #74 database and search pressure | Connection wait and the `contention` transaction outcome added. Not exported, by design: `atlas_index_operations_total` (no search index lifecycle exists) and a `retry` transaction outcome (no database-level retry exists). Not verified: a live Prometheus scrape; the PromQL in the guide is checked for series names only, not parsed by `promtool`. |
 | #72, #73, #75, #76 | Every series named in the issue exists in code. Not checked: the cardinality, partial-failure and documentation bullets one by one, and a live Prometheus scrape. |
 | #34 signed automatic updates | Upgrade journal and release gates landed in #149 (C16 Z2). Signed update delivery and rollback automation are not part of it. |
 | #38 store pricing | Observation model in #117; emission is disabled by design. |
