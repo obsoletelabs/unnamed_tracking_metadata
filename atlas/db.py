@@ -301,6 +301,12 @@ def error_class(exc: BaseException) -> str:
     return "other"
 
 
+def is_contention(exc: BaseException) -> bool:
+    """True for a lock wait that ran out, a deadlock or a serialization failure (SQLite `database is locked`, the
+    PostgreSQL classes behind `error_class`): another writer's doing, so the same work can be tried again."""
+    return error_class(exc) in _CONTENTION
+
+
 def instrument(engine: Engine) -> None:
     """Statement timing, transaction outcomes and error classes on this engine (only when metrics are enabled).
     Costs two `perf_counter` calls and a dictionary update per statement."""

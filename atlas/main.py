@@ -47,7 +47,7 @@ from .api.group_routes import router as group_router
 from .api.link_routes import router as link_api_router
 from .api.routes import router
 from .db import instrument as instrument_engine
-from .db import make_engine, make_sessionmaker, upgrade
+from .db import is_contention, make_engine, make_sessionmaker, upgrade
 from .observability import RequestTelemetry, Stats, configure_logging
 from .pages import seed_pages
 from .providers import Fetcher, build_registry
@@ -258,12 +258,31 @@ def _metrics_flush(stats: Stats, stop: threading.Event) -> None:
         _flush_quietly(stats)
 
 
+#: Seconds to wait before each further attempt at the startup replay: one try plus these retries.
+_REPLAY_RETRY_WAITS = (2.0, 5.0, 10.0, 20.0)
+
+
+def _startup_replay(maker: sessionmaker[Session], ctx: Ctx, stop: threading.Event) -> None:
+    """Run `sync.startup_replay`, trying again when another writer held the database past its lock wait (SQLite
+    `busy_timeout`, a PostgreSQL lock timeout or deadlock). It runs once per process and nothing else would run it
+    again, so a single lock timeout would leave entries parked by the previous release unapplied until the next
+    restart. Any other failure is not retried. Stops at once when `stop` is set."""
+    for attempt, wait in enumerate((*_REPLAY_RETRY_WAITS, None), 1):
+        try:
+            sync.startup_replay(maker, ctx)
+            return
+        except Exception as exc:
+            if wait is None or not is_contention(exc):
+                log.warning("startup replay failed%s: %s", f" after {attempt} attempts" if attempt > 1 else "", exc)
+                return
+            log.info("startup replay: the database is busy (attempt %d, %s); trying again in %gs", attempt, exc, wait)
+            if stop.wait(wait):
+                return
+
+
 def _sync_loop(maker: sessionmaker[Session], ctx: Ctx, stop: threading.Event, st: Any = None) -> None:
     delay = ctx.settings.sync_interval_seconds
-    try:  # once after an upgrade: entries parked by the previous release may apply now (C1.9)
-        sync.startup_replay(maker, ctx)
-    except Exception as exc:
-        log.warning("startup replay failed: %s", exc)
+    _startup_replay(maker, ctx, stop)  # once after an upgrade: entries parked by the previous release may apply (C1.9)
     from . import doctor
 
     def media_type_scan() -> None:
