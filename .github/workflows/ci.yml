@@ -11,7 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     # The suite runs 23-29 min on hosted runners (u3/A20); 30 cancelled the post-pytest steps after a green run.
     # C14-4 and A24 each ran 35-38 min; with both merged (C16 Z1) 45 cancelled pytest at 83%, all green so far.
-    timeout-minutes: 60
+    # 41-46 min on recent PR heads; run 47733044271 (PR #165) was cancelled at 60 min while ~7 CI runs shared the runners. Headroom only.
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:16
