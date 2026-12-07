@@ -18,6 +18,17 @@ uv run pytest -q
 
 PostgreSQL tests use the bundled `pgserver` automatically, or the server named by `ATLAS_TEST_PG_URL`.
 
+### How CI splits the suite
+
+The serial run took 41 to 52 minutes, so `.github/workflows/ci.yml` runs `pytest` as four parallel jobs named `pytest (shard N/4)`. Each job runs whole test files (never single tests) against its own `postgres:16` service container, because the tests that use `ATLAS_TEST_PG_URL` create and drop schemas and must not share a database.
+
+* `tools/ci_test_shards.py` lists `tests/**/test_*.py` and assigns the files greedily, longest first, using the per-file seconds in `tools/ci_test_shards_timings.json`. A file with no recorded time gets a default weight, so a new test file needs no change. The plan is deterministic. `ATLAS_TEST_SHARDS` in the workflow sets the shard count.
+* The `pytest shard plan` job and the `checks` job fail when a test file would run in no shard or in two, or when the files found differ from what `pytest --collect-only` collects. `tests/test_ci_test_shards.py` covers the same rule.
+* Ruff, the release gates, the vocabulary and fixture checks, the artifact uploads and the two drills run once, in the `checks` job. The job named `test` is an aggregate: it needs the plan, every shard and `checks`, runs even when one of them failed or was cancelled, and passes only when all succeeded.
+* Every shard uploads its JUnit report as `pytest-junit-shard-N`. To refresh the timings after the suite changes: download those artifacts and run `python tools/ci_test_shards.py update-timings pytest-junit-shard-*/pytest-junit.xml`.
+
+To run one shard locally: `uv run pytest -q $(python tools/ci_test_shards.py files --shard 2)`.
+
 ### Windows notes
 
 The suite is expected to be fully green on Windows as well as Linux. These are the platform differences the tests account for:

@@ -6,13 +6,38 @@ permissions: { contents: read }
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+env:
+  # Number of pytest shards. The plan job turns it into the job matrix, so this is the only place to change it.
+  ATLAS_TEST_SHARDS: "4"
 jobs:
-  test:
+  # Lists tests/**/test_*.py and assigns whole files to shards (tools/ci_test_shards.py: greedy longest-first on the
+  # recorded per-file durations). It fails when a test file would run in no shard or in more than one. Standard
+  # library only, so it needs no dependency install.
+  test-plan:
+    name: pytest shard plan
     runs-on: ubuntu-latest
-    # The suite runs 23-29 min on hosted runners (u3/A20); 30 cancelled the post-pytest steps after a green run.
-    # C14-4 and A24 each ran 35-38 min; with both merged (C16 Z1) 45 cancelled pytest at 83%, all green so far.
-    # 41-46 min on recent PR heads; run 47733044271 (PR #165) was cancelled at 60 min while ~7 CI runs shared the runners. Headroom only.
-    timeout-minutes: 90
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          python3 tools/ci_test_shards.py check
+          python3 tools/ci_test_shards.py github-output | tee -a "$GITHUB_OUTPUT"
+  # The whole suite, split by test file. Each shard job has its own postgres service container: the tests that use
+  # ATLAS_TEST_PG_URL create and drop schemas, so shards must never share a database.
+  pytest:
+    name: pytest (shard ${{ matrix.shard }}/${{ needs.test-plan.outputs.count }})
+    needs: test-plan
+    runs-on: ubuntu-latest
+    # The serial suite took 41-52 min (#172 raised the old single job to 90); a shard holds about a quarter of it.
+    timeout-minutes: 45
+    strategy:
+      # Let every shard finish, so one failure still reports the others.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
     services:
       postgres:
         image: postgres:16
@@ -26,10 +51,48 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --frozen --extra dev
+      - name: Run this shard's test files
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.test-plan.outputs.count }}
+        run: |
+          mapfile -t test_files < <(python3 tools/ci_test_shards.py files --shard "$SHARD" --shards "$SHARD_COUNT")
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "Shard $SHARD has no test files; refusing to run the whole suite" >&2
+            exit 1
+          fi
+          echo "Shard $SHARD of $SHARD_COUNT runs ${#test_files[@]} test files"
+          uv run pytest -q --junitxml=pytest-junit.xml "${test_files[@]}"
+      # The JUnit reports feed `python tools/ci_test_shards.py update-timings`.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pytest-junit-shard-${{ matrix.shard }}
+          path: pytest-junit.xml
+          if-no-files-found: ignore
+  # Everything the old single `test` job did besides pytest, once (not per shard).
+  checks:
+    name: lint, release gates, fixtures and drills
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: pw, POSTGRES_DB: atlas }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+    env:
+      ATLAS_TEST_PG_URL: postgresql+psycopg://postgres:pw@localhost:5432/atlas
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen --extra dev
+      - name: Every test file runs in exactly one shard, and pytest collects exactly the files the plan lists
+        run: uv run python tools/ci_test_shards.py check --against-pytest
       - run: uv run ruff check atlas tests tools e2e
       - name: Release gates (C16 section 10.1; their negative controls run first, in the test suite)
         run: uv run pytest -q tests/test_release_gates.py && uv run python tools/release_gates.py
-      - run: uv run pytest -q
       - name: Shared vocabulary file matches atlas/vocab.py (C7.4)
         run: uv run python -m tools.vocab_check check && python3 -I tools/vocab_check.py verify contracts/vocab-v1.json
       - name: Shared vocabulary file (C7.4, compared by the plugin and the Tracking App)
@@ -69,6 +132,32 @@ jobs:
           path: |
             topology-postgres.json
             restore-postgres.json
+  # The one status for the test suite: tooling keys on the job names test, e2e, docker, audit and image. It runs even
+  # when a needed job failed or was cancelled, and passes only when every needed job (every shard included) succeeded.
+  test:
+    name: test
+    if: always()
+    needs: [test-plan, pytest, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the plan, every pytest shard and the checks job to have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          needs = json.loads(os.environ["NEEDS"])
+          for name, job in needs.items():
+              print(f"{name}: {job['result']}")
+          expected = {"test-plan", "pytest", "checks"}
+          missing = expected - set(needs)
+          bad = {name: job["result"] for name, job in needs.items() if job["result"] != "success"}
+          if missing or bad:
+              raise SystemExit(f"test did not pass: missing={sorted(missing)} not-success={bad}")
+          PY
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 15
