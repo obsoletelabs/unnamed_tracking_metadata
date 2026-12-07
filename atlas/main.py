@@ -260,6 +260,28 @@ def _metrics_flush(stats: Stats, stop: threading.Event) -> None:
 
 #: Seconds to wait before each further attempt at the startup replay: one try plus these retries.
 _REPLAY_RETRY_WAITS = (2.0, 5.0, 10.0, 20.0)
+#: The same for opening the upgrade journal in `create_app` (it blocks start-up, so the waits are shorter: each
+#: attempt already waits out the database's own lock wait, 5 s on SQLite).
+_JOURNAL_RETRY_WAITS = (1.0, 2.0, 5.0, 10.0)
+
+
+def _open_upgrade_journal(maker: sessionmaker[Session], ctx: Ctx, engine: Any) -> None:
+    """Open the upgrade journal (C16 §6.3), trying again when another writer held the database past its lock wait.
+    It runs once per process, before any thread starts, and nothing opens it later: `upgrade.step` returns None while
+    there is no journal, so one lock timeout would leave every upgrade step of this process unrecorded until the next
+    restart. Only contention is retried, a bounded number of times; any other failure, and running out of retries, is
+    logged as an error and never blocks start (the next restart, or another worker, opens it)."""
+    for attempt, wait in enumerate((*_JOURNAL_RETRY_WAITS, None), 1):
+        try:
+            upgrade_journal.open_journal(maker, ctx, engine)
+            return
+        except Exception as exc:  # noqa: BLE001 - never block start
+            if wait is None or not is_contention(exc):
+                log.error("opening the upgrade journal failed%s: %s; upgrade steps are not recorded until it is "
+                          "opened (restart this node)", f" after {attempt} attempts" if attempt > 1 else "", exc)
+                return
+            log.info("upgrade journal: the database is busy (attempt %d, %s); trying again in %gs", attempt, exc, wait)
+            time.sleep(wait)
 
 
 def _startup_replay(maker: sessionmaker[Session], ctx: Ctx, stop: threading.Event) -> None:
@@ -477,10 +499,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         group_journal.startup_replay(maker, identity.node_id)
     except Exception as exc:  # noqa: BLE001 - the next group round retries through `pull`
         log.warning("group journal replay at startup failed: %s", exc)
-    try:  # C16 §6.3: the upgrade journal exists before any thread starts and before the first request is served
-        upgrade_journal.open_journal(maker, ctx, engine)
-    except Exception as exc:  # noqa: BLE001 - never block start; the sync loop's `step` reports it as last_error
-        log.error("opening the upgrade journal failed: %s", exc)
+    # C16 §6.3: the upgrade journal exists before any thread starts and before the first request is served
+    _open_upgrade_journal(maker, ctx, engine)
     stop = threading.Event()
 
     @asynccontextmanager
