@@ -5,7 +5,7 @@ recorded live and which follow published documentation)."""
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -295,7 +295,9 @@ def test_collect_stores_prices_once_and_spaces_requests(session, ctx):
     client = mock({"appdetails": fixture("steam-price-overview-gb.json")}, calls)
     slept: list[float] = []
     t = iter([0.0, 0.0, 1.0, 1.0])
-    when = datetime(2026, 11, 7, 12, tzinfo=UTC)
+    # Relative to the real clock: `ingest` checks the observation's retention (30 days) against the real now, so a
+    # fixed date here stops working once it is more than 30 days old (it did, on 2026-12-07 at 12:00 UTC).
+    when = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
     src = price_sources.SteamPrices()
     src.batch_size = 2  # two requests, so the spacing is exercised
     report = price_sources.collect(session, src, "gb", client=client, sleep=slept.append, clock=lambda: next(t),
