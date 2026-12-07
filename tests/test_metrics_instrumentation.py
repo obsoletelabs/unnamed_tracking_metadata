@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import smtplib
 import sqlite3
 import threading
@@ -37,14 +38,14 @@ from atlas import (
     sync,
 )
 from atlas.metrics import REGISTRY
-from atlas.models import OidcCode, Outbox, ProviderCache, now
+from atlas.models import OidcAccess, OidcCode, OidcState, Outbox, ProviderCache, User, now
 from atlas.providers import Fetcher, ProviderError, build_registry
 
 from .conftest import batch, build_settings
-from .test_oidc import World, exchange, follow_callback, issue
+from .test_oidc import PROVIDER, World, exchange, follow_callback, issue
 from .test_providers import make_client
 from .test_relay import node, publish, pull, transport
-from .test_web import fresh, login, signup
+from .test_web import fresh, login, signup, token
 
 ADMIN = "a" * 40
 
@@ -804,6 +805,99 @@ def test_password_sign_in_and_api_authorization_decisions(tmp_path):
     assert got[("read", "allowed", "ok")] == 1
     labels = [k for fam in REGISTRY.snapshot().values() for k, _ in fam["series"]]
     assert labels and not any("erin" in value for key in labels for value in key)
+
+
+def _browser(world):
+    return fresh(type("S", (), {"st_app": world.n_app}))
+
+
+def _link_from_profile(world, bob, iid):
+    """Bob presses "link" on his profile and approves on the provider; returns the callback location."""
+    link = bob.post(f"/me/oidc/{iid}/link", data={"csrf": token(bob, "/me/settings")})
+    assert link.status_code == 303
+    consent = world.provider.get(link.headers["location"][len(PROVIDER):])
+    fields = dict(re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)"', consent.text))
+    return world.provider.post("/oidc/authorize", data={**fields, "decision": "allow"}).headers["location"]
+
+
+def test_sign_in_refusals_are_counted_once_each_by_a_bounded_reason(tmp_path):
+    """#76: no account, an expired attempt, a different browser, an unreachable provider and a refused token
+    exchange each end the attempt with exactly one outcome, separate from the user cancelling."""
+    with World(tmp_path) as w:
+        iid, _, _ = w.add_issuer()  # nothing enabled: an unknown identity has no account
+        b = _browser(w)
+        assert follow_callback(b, w.sign_in_via(b, iid)[0]).status_code == 400
+        loc, _ = w.sign_in_via(_browser(w), iid)  # started in one browser, finished in another
+        assert follow_callback(_browser(w), loc).status_code == 400
+        b = _browser(w)
+        loc, _ = w.sign_in_via(b, iid)
+        with w.n_app.state.atlas.maker() as s:
+            for row in s.scalars(select(OidcState)):
+                row.expires_at = now() - timedelta(seconds=1)
+            s.commit()
+        assert follow_callback(b, loc).status_code == 400
+        real = w.n_app.state.atlas.http  # the provider cannot be reached: DNS failure, refusal or timeout
+        for failure in (httpx.ConnectError("name resolution failed"), httpx.ReadTimeout("slow")):
+            def down(request, failure=failure):
+                raise failure
+            w.n_app.state.atlas.http = httpx.Client(transport=httpx.MockTransport(down))
+            b = _browser(w)
+            assert follow_callback(b, w.sign_in_via(b, iid)[0]).status_code == 400
+        w.n_app.state.atlas.http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(401)))
+        b = _browser(w)
+        assert follow_callback(b, w.sign_in_via(b, iid)[0]).status_code == 400
+        w.n_app.state.atlas.http = real
+    assert series(instruments.identity_flows) == {
+        ("oidc_signin", "no_account"): 1, ("oidc_signin", "browser_mismatch"): 1, ("oidc_signin", "state_expired"): 1,
+        ("oidc_signin", "verification_failed"): 2, ("oidc_signin", "provider_refused"): 1}
+    assert count(instruments.oidc_stage, stage="callback", outcome="error") == 6
+    assert count(instruments.oidc_stage, stage="callback", outcome="ok") == 0  # no refusal is counted as a success
+    assert "central.test" not in json.dumps(REGISTRY.snapshot())
+
+
+def test_linking_is_its_own_flow_and_its_refusals_are_distinct(tmp_path):
+    with World(tmp_path) as w:
+        iid, _, _ = w.add_issuer()
+        bob = _browser(w)
+        signup(bob, "bob")
+        assert bob.post(f"/me/oidc/{iid}/link", data={"csrf": token(bob, "/me/settings")}).status_code == 403
+        with w.n_app.state.atlas.maker() as s:
+            uid = s.scalars(select(User).where(User.username == "bob")).one().id
+        assert w.node.post(f"/admin/users/{uid}/oidc", data={"csrf": token(w.node, "/admin"), "allowed": "on"}
+                           ).status_code == 303
+        assert follow_callback(bob, _link_from_profile(w, bob, iid)).status_code == 303  # linked: ok
+        assert series(instruments.identity_flows) == {("oidc_link", "ok"): 1}
+        # the same provider account cannot be linked to a second member
+        carol = _browser(w)
+        signup(carol, "carol")
+        with w.n_app.state.atlas.maker() as s:
+            cid = s.scalars(select(User).where(User.username == "carol")).one().id
+        w.node.post(f"/admin/users/{cid}/oidc", data={"csrf": token(w.node, "/admin"), "allowed": "on"})
+        assert follow_callback(carol, _link_from_profile(w, carol, iid)).status_code == 400
+        # bob's link exists but his permission is withdrawn: signing in with it is refused
+        w.node.post(f"/admin/users/{uid}/oidc", data={"csrf": token(w.node, "/admin"), "allowed": ""})
+        other = _browser(w)
+        assert follow_callback(other, w.sign_in_via(other, iid)[0]).status_code == 400
+    flows = series(instruments.identity_flows)
+    assert flows[("oidc_link", "link_conflict")] == 1 and flows[("oidc_signin", "not_allowed")] == 1
+    assert sum(flows.values()) == 3 and "bob" not in json.dumps(REGISTRY.snapshot())
+
+
+def test_provider_token_lifecycle_counts_expiry_and_revocation(tmp_path):
+    with World(tmp_path) as w:
+        cid, secret, code = issue(w)
+        ok = exchange(w, cid, secret, code, "https://app.test/cb", "v" * 50).json()
+        auth_header = {"Authorization": "Bearer " + ok["access_token"]}
+        assert w.provider.get("/oidc/userinfo", headers=auth_header).status_code == 200
+        with w.p_app.state.atlas.maker() as s:  # the access token's lifetime ends
+            for row in s.scalars(select(OidcAccess)):
+                row.expires_at = now() - timedelta(seconds=1)
+            s.commit()
+        assert w.provider.get("/oidc/userinfo", headers=auth_header).status_code == 401
+    got = series(instruments.token_operations)
+    assert got[("access_token", "validate", "ok")] == 1 and got[("access_token", "validate", "expired")] == 1
+    assert count(instruments.oidc_stage, stage="userinfo", outcome="ok") == 1
+    assert count(instruments.oidc_stage, stage="userinfo", outcome="error") == 1
 
 
 @pytest.mark.parametrize(("key", "operation"), [
