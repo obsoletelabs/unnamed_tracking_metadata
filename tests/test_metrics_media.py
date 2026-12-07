@@ -495,3 +495,16 @@ def test_an_upload_to_a_full_or_unwritable_disk_is_counted_as_a_store_error(site
     assert ops() == {("artwork", "transform", "ok"): 1, ("artwork", "store", "storage_error"): 1}
     with site.st.maker() as s:
         assert s.scalars(select(Artwork).where(Artwork.canonical_id == site.gid)).first() is None
+
+
+def test_a_logo_upload_to_an_unwritable_media_dir_is_a_503_and_a_store_error(site):  # noqa: F811
+    signup(site, "alice")  # the first account administers
+    t = token(site, "/admin/settings")
+    unwritable = str(site.st.base.media_dir) + "-file"
+    open(unwritable, "w").close()
+    site.st.base = site.st.base.model_copy(update={"media_dir": unwritable})
+    site.st.ctx.settings = site.st.ctx.settings.model_copy(update={"media_dir": unwritable})
+    r = site.post("/admin/branding/logo", data={"csrf": t}, files={"file": ("logo.png", png(30, 40), "image/png")})
+    assert r.status_code == 503  # the node cannot store images; it was a 500 before
+    assert ops() == {("site_logo", "transform", "ok"): 1, ("site_logo", "store", "storage_error"): 1}
+    assert "/media/" not in site.get("/").text.split('<main id="main" tabindex="-1">')[0]  # no logo was set
