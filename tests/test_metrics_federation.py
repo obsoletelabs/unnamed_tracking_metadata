@@ -300,6 +300,37 @@ def test_an_unpinned_origin_never_becomes_a_label_and_series_sets_stay_bounded(t
     assert worst <= 2 * len(instruments.FEDERATION_OUTCOMES) + 3 * 20 + 40  # far below the allowlist product
 
 
+def test_an_unpinned_origin_leaves_node_state_untouched_but_a_pinned_one_keeps_its_info_hints(tmp_path):
+    """#163: the unsigned `/sync/info` hints (`introduced_through`, `media_withheld`, `records`) are remembered per
+    feed for display, but only for an origin whose key is pinned. A refused, unpinned origin writes no row at all,
+    so a peer address answering under ever-new ids cannot grow `node_state` with keys it chose."""
+    pinned, stranger = Node(tmp_path, "pinned", "authority"), Node(tmp_path, "stranger", "authority")
+    mirror = Node(tmp_path, "mirror", "mirror")
+    pinned.publish("Pinned")
+    stranger.publish("Stranger")
+
+    def hints(body):
+        return {**body, "introduced_through": 1, "media_withheld": 2,
+                "records": {"live": 3, "introduced": 2, "not_federated": 1}}
+
+    def state():
+        with mirror.st.maker() as session:
+            return dict(session.execute(select(NodeState.key, NodeState.value)).all())
+
+    # control: a pinned origin's hints are still remembered, exactly as before
+    pull_once(mirror, Wire(pinned, info=hints), pinned)
+    after_pinned = state()
+    assert after_pinned["sync_introduced_through:" + pinned.node_id] == "1"
+    assert after_pinned["sync_media_withheld:" + pinned.node_id] == "2"
+    assert after_pinned["sync_records:" + pinned.node_id] == '{"introduced": 2, "live": 3, "not_federated": 1}'
+
+    for _ in range(3):  # an origin nobody pinned, with every hint populated
+        with pytest.raises(sync.SyncError):
+            pull_once(mirror, Wire(stranger, info=hints), pinned, trusted=trusted(pinned))
+    assert state() == after_pinned  # nothing written, nothing deleted
+    assert not [k for k in state() if stranger.node_id in k]
+
+
 def test_the_observed_head_is_a_hint_and_never_the_applied_state(net):
     authority, mirror = net
     for title in ("One", "Two"):
