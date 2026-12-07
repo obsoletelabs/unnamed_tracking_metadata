@@ -2325,12 +2325,14 @@ def _pull_once(maker: sessionmaker[Session], ctx: Ctx, client: httpx.Client, ups
     if follow is None and peer_id is not None:
         inferred = FOLLOW_RELAYED if relay else FOLLOW_OWN
         _note_inferred(maker, peer_id, inferred, top.get("node_id") if relay else None)
-    if not relay:  # C13 §3.4: `introduced_through` (the `upstream_defect` sub-reason) and `media_withheld`
-        _note_info(maker, node_id, top)
     pub = keys.get(node_id)
     if pub is None:
         raise _refused("untrusted_key",
                        f"upstream key {node_id} is not trusted (pin it under Admin → Peers or in ATLAS_TRUSTED_KEYS)")
+    if not relay:  # C13 §3.4: `introduced_through` (the `upstream_defect` sub-reason) and `media_withheld`
+        # Only after the pin check (#163): an origin nobody pinned is refused without writing a row, so a peer that
+        # answers under ever-new ids cannot make this node store keys it chose.
+        _note_info(maker, node_id, top)
     try:
         upstream = negotiate(top)
         with maker() as session:
