@@ -161,7 +161,10 @@ async def logo_upload(p: Annotated[Ctx, Depends(admin_form)], file: Annotated[Up
         raise HTTPException(400, f"That is not a usable image: {exc}") from exc
     if max(w, h) > 1024:
         raise HTTPException(400, "The logo may be at most 1024 pixels wide or tall.")
-    digest = media.store_measured("site_logo", s, data, ext)
+    try:
+        digest = media.store_measured("site_logo", s, data, ext)
+    except (OSError, media.MediaStorageError) as exc:  # `store` reports a failed write as MediaStorageError
+        raise HTTPException(503, "This node cannot store images right now; check ATLAS_MEDIA_DIR.") from exc
     _set(p, "logo_hash", digest)
     return go("/admin/settings", "saved")
 
