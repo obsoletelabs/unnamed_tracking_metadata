@@ -336,7 +336,7 @@ class Stats:
     def _catalog(self, state, session):
         from . import catalog_metrics
 
-        return catalog_metrics.lines(session)
+        return catalog_metrics.lines(session) + catalog_metrics.enrichment_lines(session, state.ctx.settings)
 
     def _media_storage(self, state, session):
         from . import media

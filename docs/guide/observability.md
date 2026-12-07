@@ -222,16 +222,64 @@ node (the name says so; it is not a total of both directions). The outgoing dire
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `atlas_catalog_entities` | gauge | `media_type` = built-in types (`game anime movie …`) or `custom`, `state` = `live merged` | Records |
-| `atlas_catalog_field_coverage` | gauge | `media_type`, `field` = `release_date artwork external_ids developer publisher achievements`, `state` = `present missing` | Live records with and without the field. `present + missing` = live records of that type. `achievements` is exported for games only (not applicable elsewhere) |
-| `atlas_catalog_relationships` | gauge | `type` = the C6 relation types or `other`, `state` = `active ended` | Relations |
-| `atlas_catalog_achievement_definitions` | gauge | `state` = `active unobtainable unknown retired` | Catalogue achievement definitions (never unlocks or progress) |
+| `atlas_catalog_entities` | gauge | `media_type` = built-in types (`game anime movie …`) or `custom`, `state` = `live merged` | Records. `merged` records redirect to a live one and are in no other series |
+| `atlas_catalog_field_coverage` | gauge | `media_type`, `field` = `description release_date artwork external_ids developer publisher achievements authors`, `state` = `present missing` | Live records with and without the field. `present + missing` = `atlas_catalog_entities{state="live"}` of that type. A field is exported only for the types it applies to: `achievements` for games, `authors` (a book's credits) for books. `developer` and `publisher` are the credits of the other types. An empty text counts as missing |
+| `atlas_catalog_relationships` | gauge | `type` = the C6 relation types or `other`, `state` = `active ended unresolved` | Relations, mutually exclusive. `unresolved` is an active relation with a merged-away or missing endpoint: a defect (an active relation always joins two live records), normally 0 |
+| `atlas_catalog_achievement_definitions` | gauge | `state` = `active unobtainable unknown retired` | Catalogue achievement definitions (never unlocks or progress). `unknown`: the source gave no status; `retired`: the source stopped listing it |
+| `atlas_catalog_achievement_coverage` | gauge | `field` = `description icon rarity`, `state` = `present missing` | Definitions a source still lists (not `retired`) with and without each field. `icon` is an icon address, `rarity` a measured global percentage. Absent when there are no such definitions |
 | `atlas_catalog_review_pending` | gauge | `queue` = `match_review proposal field_conflict` | Open match reviews, pending proposals and fields with conflicting sources |
-| `atlas_enrichment_operations_total` | counter | `operation` = `provider_import`, `outcome` = `created matched review not_found failed` | Imports of a provider record into the catalogue |
+| `atlas_enrichment_operations_total` | counter | `operation` = `provider_import follower_enrich`, `outcome` (below) | Enrichment work, by operation |
+| `atlas_enrichment_queue_jobs` | gauge (collector, cached) | none | Jobs waiting in the follower enrichment queue. Absent while `ATLAS_SYNC_ENRICH_FROM_OWN_PROVIDERS` is off (no queue), so absent is not zero |
 | `atlas_book_isbn_rejected_total` | counter | `field` = `isbn_13 isbn_10` | Book edition ISBNs dropped as invalid (bad check digit or length); never guessed |
 
-Admin-defined media types are one `custom` group; their names are never label values. A description field is not
-measured: this release has no structured description to count. No player identity or personal progress is exported.
+`atlas_enrichment_operations_total` outcomes by operation:
+
+* `provider_import`: one import of a provider record into the catalogue (an operator's *Import*, the API route, or a
+  follower job). `created` (a new record), `matched` (merged into an existing record), `review` (an uncertain match: it
+  waits for a curator and no media is attached), `unchanged` (the provider sent the payload this node already holds, or
+  an older one: no observation was written; artwork and achievements may still have been refreshed), `not_found` (the
+  provider has no such record) and `failed` (the provider was unreachable or anything else raised; the error still reaches
+  the caller). Importing a record again after a provider-side change is `matched`, not `created`.
+* `follower_enrich`: the C13 §5.1 queue (off by default). `queued` (a job was added when a `record` from a peer
+  applied) and `skipped` (a store id was not queued: another record holds it, it is not a valid id, or this node does not
+  run that provider) are counted as ids are handled. `completed`, `failed`, `deferred` (over the per-peer hourly
+  allowance) and `dropped` (the record is gone or the id was taken meanwhile) are counted once per pass over a job. A
+  `failed` or `deferred` job stays queued and is counted again on the next pass, so these count passes, not distinct jobs.
+  A `completed` pass also records one `provider_import` outcome.
+
+Semantics, and what is deliberately not exported:
+
+* **Denominators and not-applicable.** Coverage divides by live records of the same media type group, so the ratio is
+  `present / (present + missing)`. A field that does not apply to a type is not exported for it, so absence never reads as
+  a defect. `atlas_catalog_entities` and the coverage series of a media type exist only once the catalogue holds a record
+  of it: an empty catalogue has no coverage series (and no `0/0`), while `atlas_catalog_review_pending` and
+  `atlas_catalog_achievement_definitions` are counts over tables that exist and so read a true 0.
+* **Not exported, because Atlas does not hold the data.** There is no `invalid` coverage state: values are validated when
+  written, so a stored value is present or absent. There is no `queued` or `unchanged`-per-field enrichment: Atlas has no
+  enrichment queue other than the follower one above. There is no per-field provenance aggregate: the winning source of
+  each field lives in each record's `explain` document and would need a per-record scan, so it is not exported (the
+  `field_conflict` queue is). Multiplayer and other custom fields are admin-defined names and are not exported at all (that
+  would be a label from user input); no count of individual achievements per player, unlocks or progress exists here.
+* **Cost.** The collector is 15 grouped read-only statements, never one per record, and runs at most once per
+  `ATLAS_METRICS_CACHE_SECONDS` per process (`tests/test_metrics_catalog_quality.py` asserts the statement count does not
+  change with the catalogue). Measured on a synthetic SQLite catalogue (one 4-core sandbox, rows inserted in bulk, so an
+  order of magnitude, not a Postgres figure): about 20 ms for 2 000 records, 0.36 s for 50 000 and 2 s for 200 000.
+  The time is linear in records. The scrape that triggers a refresh pays it; read
+  `atlas_collector_refresh_duration_seconds{collector="catalog"}` on your own data. If it grows past a few seconds raise
+  `ATLAS_METRICS_CACHE_SECONDS`.
+* **Failure.** The collector is all or nothing: one failing statement drops every `atlas_catalog_*` and
+  `atlas_enrichment_queue_jobs` series (never a partial or zero result) and sets `atlas_collector_success{collector="catalog"}`
+  to 0. The next scrape retries; the other collectors and the counters are unaffected.
+* **Reset and aggregation.** `atlas_catalog_*` and `atlas_enrichment_queue_jobs` are read from the database, so every
+  replica reports the same numbers: use `max by (...)`, never `sum`. They are up to `ATLAS_METRICS_CACHE_SECONDS` old.
+  `atlas_enrichment_operations_total` is a process counter (restarts at zero, `rate()` and `increase()` cope; with
+  `ATLAS_METRICS_DIR` the workers are summed; across replicas use `sum by`). A queue job is a database row, so a restart
+  loses no job, only the counters.
+* **Labels.** `media_type` is the built-in list plus `custom` (admin-defined type names never become label values), and the
+  rest are the enums above. The collector exports at most 16 entity series (8 groups x 2 states), 100 coverage series (8
+  groups x 6 fields, plus `achievements` for games and `authors` for books, x 2 states) and 3 x (relation types + 1)
+  relationship series, about 175 in all, well under the 2 500-series family budget; `tests/test_metrics_catalog_quality.py`
+  checks the count against the data with 30 custom types. No title, id, source name, provider id or person is a label value.
 
 **Media and image cache (#73)**
 
@@ -381,15 +429,15 @@ A scrape runs one `SELECT 1`, one small read of the migration table, one tempora
 media directory, a few indexed or grouped reads (feed head, outbox states and oldest pending message, peers, cursors,
 the two backup evidence rows) and a directory listing for the backup timestamp. The migration scripts are parsed once
 per process. The two expensive collectors are cached per process for `ATLAS_METRICS_CACHE_SECONDS` (default 300):
-`catalog` (about a dozen grouped `COUNT` queries) and `media_storage` (a walk of `ATLAS_MEDIA_DIR`, stopped at 200 000
+`catalog` (15 grouped `COUNT` queries) and `media_storage` (a walk of `ATLAS_MEDIA_DIR`, stopped at 200 000
 files, plus three artwork counts). While one scrape refreshes a cached collector, a concurrent scrape is served the
 previous result rather than starting a second refresh. Scrape every 15 to 60 seconds, not faster, and watch
 `atlas_collector_duration_seconds` and `atlas_collector_refresh_duration_seconds`.
 
 Measured cost of the recording itself (SQLite, one Windows development host, so treat the numbers as an order of
 magnitude): statement timing adds about 6 to 9 microseconds to each statement (14-16 µs to 21-24 µs for `SELECT 1`);
-a title search is still one statement; the `catalog` collector runs 12 grouped queries and took 25 to 40 ms on a
-2 000-record catalogue. Every other family costs a dictionary update under a lock, and nothing at all while
+a title search is still one statement; the `catalog` collector runs 15 grouped queries and took about 20 ms on a
+2 000-record catalogue (a different, Linux sandbox; see the catalogue section for 50 000 and 200 000 records). Every other family costs a dictionary update under a lock, and nothing at all while
 `ATLAS_METRICS_ENABLED` is off.
 Each collector is isolated: if one fails, the rest of the scrape is still returned, the failed collector's
 series are **absent** (not zero) and `atlas_collector_success{collector=...}` is 0. If the database itself is
@@ -693,12 +741,20 @@ sum by (provider) (rate(atlas_provider_cache_requests_total{result=~"hit|negativ
 sum by (provider, reason) (increase(atlas_provider_backoff_total[1h]))
 min by (provider) (atlas_provider_rate_limit_remaining)  # as of the last call: see the quota note above
 
-# Catalogue: share of live games with each field, review backlog, enrichment outcomes
+# Catalogue: share of live games with each field (a gauge per replica: max, or the ratio of sums, never a plain sum)
 # (every instance reports the same rows, so the ratio is right however many are summed)
 sum by (field) (atlas_catalog_field_coverage{media_type="game",state="present"})
   / sum by (field) (atlas_catalog_field_coverage{media_type="game"})
+# Catalogue: live records and growth by type, relations that need repair, achievement definition completeness
+max by (media_type) (atlas_catalog_entities{state="live"})
+delta(max by (media_type) (atlas_catalog_entities{state="live"})[7d:1h])
+max by (type) (atlas_catalog_relationships{state="unresolved"}) > 0
+sum by (field) (atlas_catalog_achievement_coverage{state="present"}) / sum by (field) (atlas_catalog_achievement_coverage)
+# Review backlog, and enrichment: imports by outcome, the follower queue's passes, and jobs still waiting
 max by (queue) (atlas_catalog_review_pending)
-sum by (outcome) (increase(atlas_enrichment_operations_total[1d]))
+sum by (outcome) (increase(atlas_enrichment_operations_total{operation="provider_import"}[1d]))
+sum by (outcome) (increase(atlas_enrichment_operations_total{operation="follower_enrich"}[1h]))
+max(atlas_enrichment_queue_jobs)
 
 # Media: download failures by code, cache efficiency of /media, storage (a shared volume: max, not sum)
 sum by (outcome) (increase(atlas_media_operations_total{operation="fetch",outcome!="ok"}[1h]))
@@ -750,6 +806,25 @@ groups:
         # the gauge is as of the last response: ignore it once the provider's own reset time has passed
         expr: (atlas_provider_rate_limit_remaining < 10) unless on (instance, provider) (atlas_provider_rate_limit_reset_timestamp_seconds <= time())
         for: 5m
+      - alert: AtlasReviewBacklogGrowing
+        # the gauge is per replica from the same database: compare one value with itself a day ago
+        expr: max by (queue) (atlas_catalog_review_pending) > 50 and max by (queue) (atlas_catalog_review_pending) > max by (queue) (atlas_catalog_review_pending offset 1d)
+        for: 6h
+        annotations:
+          description: "The {{ $labels.queue }} queue is above 50 and larger than yesterday. A backlog is work waiting for a curator, not an outage."
+      - alert: AtlasRelationsUnresolved
+        expr: max by (type) (atlas_catalog_relationships{state="unresolved"}) > 0
+        for: 1h
+        annotations:
+          description: "Active relations point at a merged-away record; a merge should have moved them."
+      - alert: AtlasEnrichmentStuck
+        # jobs wait and no pass completed one for six hours. `unless`, not `== 0`: before the first completion the
+        # counter has no series at all. (A counter's first increment is not seen by increase(): the first completion
+        # after a restart can raise this once.) A provider outage on top shows in AtlasProviderFailing.
+        expr: (max(atlas_enrichment_queue_jobs) > 0) unless (sum(increase(atlas_enrichment_operations_total{operation="follower_enrich",outcome="completed"}[6h])) > 0)
+        for: 30m
+        annotations:
+          description: "The follower enrichment queue has waiting jobs and none completed for six hours: check the per-peer hourly allowance (deferred), the provider (failed) and the provider keys. Absent data means enrichment is off."
       - alert: AtlasDatabaseContention
         expr: sum by (instance) (rate(atlas_database_errors_total{class=~"lock_timeout|deadlock|serialization"}[5m])) > 0.1
         for: 10m
@@ -816,7 +891,15 @@ An operations dashboard over the same series (import it next to the service over
      "targets": [{"expr": "sum by (flow, outcome) (increase(atlas_identity_flows_total[1h]))", "legendFormat": "{{flow}} {{outcome}}", "datasource": "${DS_PROMETHEUS}"}]},
     {"id": 10, "type": "timeseries", "title": "Denied API requests by scope", "gridPos": {"x": 12, "y": 28, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
-     "targets": [{"expr": "sum by (scope, reason) (rate(atlas_authorization_decisions_total{decision=\"denied\"}[15m]))", "legendFormat": "{{scope}} {{reason}}", "datasource": "${DS_PROMETHEUS}"}]}
+     "targets": [{"expr": "sum by (scope, reason) (rate(atlas_authorization_decisions_total{decision=\"denied\"}[15m]))", "legendFormat": "{{scope}} {{reason}}", "datasource": "${DS_PROMETHEUS}"}]},
+    {"id": 11, "type": "timeseries", "title": "Share of live games with each field", "gridPos": {"x": 0, "y": 35, "w": 12, "h": 7},
+     "datasource": "${DS_PROMETHEUS}",
+     "targets": [{"expr": "sum by (field) (atlas_catalog_field_coverage{media_type=\"game\",state=\"present\"}) / sum by (field) (atlas_catalog_field_coverage{media_type=\"game\"})", "legendFormat": "{{field}}", "datasource": "${DS_PROMETHEUS}"}]},
+    {"id": 12, "type": "timeseries", "title": "Enrichment passes, review backlog and queue", "gridPos": {"x": 12, "y": 35, "w": 12, "h": 7},
+     "datasource": "${DS_PROMETHEUS}",
+     "targets": [{"expr": "sum by (operation, outcome) (increase(atlas_enrichment_operations_total[1h]))", "legendFormat": "{{operation}} {{outcome}}", "datasource": "${DS_PROMETHEUS}"},
+                 {"expr": "max by (queue) (atlas_catalog_review_pending)", "legendFormat": "review {{queue}}", "datasource": "${DS_PROMETHEUS}"},
+                 {"expr": "max(atlas_enrichment_queue_jobs)", "legendFormat": "queued jobs", "datasource": "${DS_PROMETHEUS}"}]}
   ]
 }
 ```
