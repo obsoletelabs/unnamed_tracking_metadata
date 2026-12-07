@@ -200,7 +200,7 @@ search_results = REGISTRY.histogram(
 # ---- background work, mail and recovery (#75) ---------------------------------------------------------------
 BACKGROUND_OPERATIONS = ("housekeeping", "price_purge", "decision_prune", "retired_purge", "media_cache",
                          "mail_delivery", "mail_purge", "backup", "sync_round", "scheduled_introduce", "group_round",
-                         "link_round")
+                         "link_round", "scope_projection", "upgrade_step")
 background_ops = REGISTRY.counter(
     "atlas_background_operations_total", "Background task runs by outcome (skipped: not due or not configured)",
     {"operation": BACKGROUND_OPERATIONS, "outcome": ("ok", "error", "skipped")})
