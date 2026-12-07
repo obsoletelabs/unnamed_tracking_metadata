@@ -285,9 +285,9 @@ Semantics, and what is deliberately not exported:
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `atlas_media_operations_total` | counter | `kind` = `artwork achievement_icon`, `operation` = `fetch store`, `outcome` = `ok deferred storage_error error` or a C12 `media_error` code | `fetch` downloads (from the delivering peer first, then the origin) and decode-validates; `deferred` is this node's own per-host limit, not a failure |
-| `atlas_media_operation_duration_seconds` | histogram (s) | `kind`, `operation` | Fetch and store latency |
-| `atlas_media_transfer_bytes_total` | counter (bytes) | `source` = `origin peer group` | Image bytes downloaded, valid or not (`group`: from a member of this node's owner group, `assist.blob`) |
+| `atlas_media_operations_total` | counter | `kind` = `artwork achievement_icon site_logo`, `operation` = `fetch store transform delete`, `outcome` = `ok deferred storage_error error cancelled` or a C12 `media_error` code | `fetch` downloads (from the delivering peer first, then the origin, then the group) and decode-validates; `store` writes a file to `ATLAS_MEDIA_DIR` (downloads and uploads); `transform` re-encodes an upload without metadata; `delete` removes a file. `deferred` is this node's own per-host limit, not a failure; `cancelled` is an interrupt, not an image problem |
+| `atlas_media_operation_duration_seconds` | histogram (s) | `kind`, `operation` = `fetch store transform` | Latency of each (a delete is not timed). Buckets (seconds): 0.05 0.1 0.25 0.5 1 2.5 5 10 30 60 300 900 |
+| `atlas_media_transfer_bytes_total` | counter (bytes) | `source` = `origin peer group` | Image bytes **received**, counted after content decoding (never wire bytes), whether or not the image then passed validation, and including what was read of a download that was stopped at the size cap. `group`: from a member of this node's owner group, `assist.blob` |
 | `atlas_group_assist_jobs_total` | counter | `result` = `applied none_has_it merge_hint rejected error media_type_not_adopted` | Records this node asked its owner group for, by result (see [node groups](node-groups.md#asking-your-nodes)) |
 | `atlas_group_assist_rejected_total` | counter | `reason` = `bad_signature wrong_requester hash_mismatch bad_image too_large` | Group answers refused before anything applied; the helper is suspect for an hour |
 | `atlas_group_assist_bytes_total` | counter (bytes) | `role` = `served asked` | Image bytes moved by the group media fallback |
@@ -296,14 +296,56 @@ Semantics, and what is deliberately not exported:
 | `atlas_link_contributions_sent_total` | counter | `result` = `accepted duplicate refused retry unauthorized error` | Contributions a linked node sent to its main Atlas, by the main's answer |
 | `atlas_media_cache_requests_total` | counter | `route` = `image media`, `result` = `hit redirect miss refused` | `image`: `/api/v2/artwork/{id}/image`; `media`: `/media/{digest}` on the API and the site. `refused`: the source's policy does not serve it here |
 | `atlas_media_cache_evictions_total` | counter | `reason` = `manual` | Images forgotten by *Clear cache*; Atlas has no automatic expiry or size-based eviction |
-| `atlas_media_storage_present` | gauge (collector) | none | 1 when `ATLAS_MEDIA_DIR` exists; when 0 the usage series below are absent (unknown, not zero) |
+| `atlas_media_storage_present` | gauge (collector) | none | 1 when `ATLAS_MEDIA_DIR` exists; when 0 the usage series below (and `atlas_media_filesystem_bytes`) are absent (unknown, not zero) |
 | `atlas_media_storage_bytes`, `atlas_media_storage_files` | gauge (collector, cached) | none | Bytes and files under `ATLAS_MEDIA_DIR` as **this instance** sees it: per node, or the shared total when replicas mount one volume (then use `max`, not `sum`) |
 | `atlas_media_storage_scan_truncated` | gauge (collector) | none | 1 when the walk stopped at 200 000 files (the byte count is then a lower bound) |
-| `atlas_media_artwork` | gauge (collector, cached) | `state` = `total cached failing` | Artwork rows |
+| `atlas_media_filesystem_bytes` | gauge (collector, cached) | `state` = `free total` | Free and total bytes of the filesystem under `ATLAS_MEDIA_DIR` as the operating system reports them to this process (a container sees its volume; an overlay or a shared volume can include other data). Absent when the system cannot say. This is the only capacity Atlas can know: there is no configured budget |
+| `atlas_media_artwork` | gauge (collector, cached) | `state` = `total cached failing` | Artwork rows. Read from the database, so exported whether or not the directory exists |
 
 Served image bytes are `atlas_http_response_bytes_total{kind="image"}`. Atlas answers image requests with the full file
 (no 304 handling of its own), so a CDN or proxy cache in front is where conditional revalidation shows up. There is no
 storage budget setting, so no budget series is exported.
+
+What each proposal in the issue maps to, and what is not exported because Atlas does not do it:
+
+* **Revalidate, conditional fetches, 304.** Atlas never revalidates a cached image: a downloaded file is content-addressed
+  and kept until an administrator clears the cache, and the download sends no `If-None-Match`, `If-Modified-Since` or
+  `Range` (`tests/test_metrics_media.py` asserts the request headers). There is therefore no `revalidate` operation, no
+  `stale` or `negative-cache` cache result and no 304 byte accounting. An origin that answers 304 anyway is a `status_4xx`
+  fetch with no bytes. The nearest thing to a negative cache is the back-off after a failed download (`fail_count`,
+  `next_try_at`): the rows waiting on it are `atlas_media_artwork{state="failing"}`.
+* **Serve.** `atlas_media_cache_requests_total` is the serve counter (`hit`, `redirect` to the provider host, `miss`,
+  `refused`), by route; it counts requests, not bytes. Latency and bytes of a served image are the HTTP families for the
+  route templates `/media/{digest}` and `/api/v2/artwork/{art_id}/image`. Bytes are counted from the response body messages
+  the server sends: a server that streams the file with the ASGI `pathsend` extension would not show them (uvicorn, the
+  container default, does not offer it; this was checked in its source, not by running another server). Atlas adds no
+  compression to images, so these are file bytes.
+* **Transform.** The only transformation is re-encoding an upload without its metadata (`operation="transform"`, kinds
+  `artwork`, `achievement_icon`, `site_logo`); there are no thumbnails or resizes, so none is measured. An upload over the
+  size limit is refused before any work and appears only as a 400 in `atlas_http_requests_total`.
+* **Delete.** A `delete` is one file removed (by *Clear cache* or by a refused upload being rolled back).
+  `atlas_media_cache_evictions_total{reason="manual"}` counts the *images forgotten* by *Clear cache*; two images with the
+  same bytes are one file. Atlas has no expiry or size-pressure eviction, so there is no `expired` or `pressure` reason.
+* **Stampedes.** The request path never downloads: a request for an uncached image is a `miss`, and the background cache
+  does the download, at most `ATLAS_MEDIA_HOST_CONCURRENCY` (default 2) at once and `ATLAS_MEDIA_HOST_RPM` per minute for
+  one host per process. A burst of downloads of one URL is therefore visible as `fetch` outcomes (`ok`, or `deferred` when
+  the limit held it back), not as many parallel requests to the origin.
+* **Disk-write failure.** `store` with `storage_error` (the directory is missing, read-only, full or not a directory). A
+  cache pass stops at the first one and the worker retries on its next wake-up (5 s), so a broken volume shows as a steady
+  `storage_error` rate and `atlas_background_operations_total{operation="media_cache",outcome="error"}`; the image row is
+  left as it was (no back-off, not counted as the image's failure). An upload to a node that cannot store answers 503.
+* **Reset and aggregation.** All the counters and the histogram are process counters: they restart at zero with the worker
+  and `rate()` / `increase()` cope; with `ATLAS_METRICS_DIR` the workers on a host are summed; across replicas use
+  `sum by (...)`. The cache loop runs in every replica, each with its own per-host limits, so a shared volume is written
+  by all of them. `atlas_media_storage_*` and `atlas_media_filesystem_bytes` describe the directory as **this instance**
+  sees it: per node when each has its own, the shared total when replicas mount one volume (use `max`, never `sum`).
+  `atlas_media_artwork` comes from the database (`max`). Cached gauges are up to `ATLAS_METRICS_CACHE_SECONDS` old and the
+  directory walk stops at 200 000 files (`atlas_media_storage_scan_truncated`).
+* **Labels.** `kind` (3), `operation` (4), `outcome` (the enum above, 23), `source` (3), `route` (2), `result` (4),
+  `reason` (1) and `state` are fixed in code: at most 480 `atlas_media_operations_total` series and 240 histogram series,
+  counting the `other` value each label folds unexpected input into (the family budget is 2 500).
+  No URL, host, digest, file path, entity id or error text is ever a label value, and a failed download never puts the
+  origin's message into one (`tests/test_metrics_media.py` runs the failure classes and checks the labels).
 
 **Database and search (#74)**
 
@@ -761,6 +803,16 @@ sum by (outcome) (increase(atlas_media_operations_total{operation="fetch",outcom
 sum(rate(atlas_media_cache_requests_total{route="media",result="hit"}[1h]))
   / sum(rate(atlas_media_cache_requests_total{route="media"}[1h]))
 max(atlas_media_storage_bytes)
+# Media, more: cache throughput by operation, fetch p95 and bytes by where they came from, origin failure share, storage errors
+sum by (kind, operation, outcome) (rate(atlas_media_operations_total[15m]))
+histogram_quantile(0.95, sum by (le, operation) (rate(atlas_media_operation_duration_seconds_bucket{kind="artwork"}[30m])))
+sum by (source) (rate(atlas_media_transfer_bytes_total[1h]))
+sum(rate(atlas_media_operations_total{operation="fetch",outcome=~"timeout|dns_failed|status_5xx"}[1h])) / sum(rate(atlas_media_operations_total{operation="fetch",outcome!~"deferred|cancelled"}[1h]))
+sum by (instance) (rate(atlas_media_operations_total{operation=~"store|delete",outcome="storage_error"}[15m]))
+# Media storage: free share of the filesystem per instance, growth, and what the HTTP layer served as images
+atlas_media_filesystem_bytes{state="free"} / ignoring (state) atlas_media_filesystem_bytes{state="total"}
+predict_linear(max(atlas_media_storage_bytes)[7d:1h], 14 * 24 * 3600)
+sum(rate(atlas_http_response_bytes_total{kind="image"}[1h]))
 
 # Database and search: statement p95 by class, contention, search p95 and the zero-result share
 histogram_quantile(0.95, sum by (le, operation) (rate(atlas_database_query_duration_seconds_bucket[5m])))
@@ -848,6 +900,20 @@ groups:
       - alert: AtlasSignInFailuresHigh
         expr: sum by (instance) (rate(atlas_identity_flows_total{outcome!~"ok|bad_credentials|provider_cancelled"}[15m])) > 0.1
         for: 15m
+      - alert: AtlasMediaStorageFailing
+        # a full, read-only or missing media volume: nothing new can be cached or uploaded on this instance
+        expr: sum by (instance) (increase(atlas_media_operations_total{operation="store",outcome="storage_error"}[15m])) > 0
+        for: 10m
+        annotations:
+          description: "Images cannot be written to ATLAS_MEDIA_DIR (also see AtlasMediaDegraded and the free-space rule). Uploads answer 503."
+      - alert: AtlasMediaDiskLow
+        # the free share of the filesystem under ATLAS_MEDIA_DIR as the OS reports it; absent when unknown
+        expr: (atlas_media_filesystem_bytes{state="free"} / ignoring (state) atlas_media_filesystem_bytes{state="total"}) < 0.1
+        for: 30m
+      - alert: AtlasMediaOriginsFailing
+        # downloads that reached an origin and failed for a reason on its side; bad images and policy refusals are not in it
+        expr: sum by (instance) (rate(atlas_media_operations_total{operation="fetch",outcome=~"timeout|dns_failed|status_5xx"}[30m])) / sum by (instance) (rate(atlas_media_operations_total{operation="fetch",outcome!~"deferred|cancelled"}[30m])) > 0.5
+        for: 30m
 ```
 
 An operations dashboard over the same series (import it next to the service overview above):
@@ -874,9 +940,10 @@ An operations dashboard over the same series (import it next to the service over
     {"id": 5, "type": "table", "title": "Catalogue coverage (games)", "gridPos": {"x": 0, "y": 14, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
      "targets": [{"expr": "max by (field, state) (atlas_catalog_field_coverage{media_type=\"game\"})", "instant": true, "format": "table", "datasource": "${DS_PROMETHEUS}"}]},
-    {"id": 6, "type": "timeseries", "title": "Media fetch failures", "gridPos": {"x": 12, "y": 14, "w": 12, "h": 7},
+    {"id": 6, "type": "timeseries", "title": "Media fetch failures and storage errors", "gridPos": {"x": 12, "y": 14, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
-     "targets": [{"expr": "sum by (outcome) (rate(atlas_media_operations_total{operation=\"fetch\",outcome!=\"ok\"}[1h]))", "legendFormat": "{{outcome}}", "datasource": "${DS_PROMETHEUS}"}]},
+     "targets": [{"expr": "sum by (outcome) (rate(atlas_media_operations_total{operation=\"fetch\",outcome!=\"ok\"}[1h]))", "legendFormat": "{{outcome}}", "datasource": "${DS_PROMETHEUS}"},
+                 {"expr": "sum(rate(atlas_media_operations_total{operation=~\"store|delete\",outcome=\"storage_error\"}[1h]))", "legendFormat": "storage errors", "datasource": "${DS_PROMETHEUS}"}]},
     {"id": 7, "type": "timeseries", "title": "Statement, search and connection-wait p95 (s)", "gridPos": {"x": 0, "y": 21, "w": 12, "h": 7},
      "datasource": "${DS_PROMETHEUS}",
      "targets": [{"expr": "histogram_quantile(0.95, sum by (le, operation) (rate(atlas_database_query_duration_seconds_bucket[5m])))", "legendFormat": "db {{operation}}", "datasource": "${DS_PROMETHEUS}"},

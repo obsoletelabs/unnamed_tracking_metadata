@@ -343,12 +343,16 @@ class Stats:
 
         usage = media.storage_usage(state.ctx.settings)
         lines = ["# TYPE atlas_media_storage_present gauge", f"atlas_media_storage_present {int(usage['present'])}"]
-        if not usage["present"]:
-            return lines  # no directory: usage unknown, not zero
-        lines += ["# TYPE atlas_media_storage_bytes gauge", f"atlas_media_storage_bytes {usage['bytes']}",
-                  "# TYPE atlas_media_storage_files gauge", f"atlas_media_storage_files {usage['files']}",
-                  "# TYPE atlas_media_storage_scan_truncated gauge",
-                  f"atlas_media_storage_scan_truncated {int(usage['truncated'])}"]
+        if usage["present"]:
+            lines += ["# TYPE atlas_media_storage_bytes gauge", f"atlas_media_storage_bytes {usage['bytes']}",
+                      "# TYPE atlas_media_storage_files gauge", f"atlas_media_storage_files {usage['files']}",
+                      "# TYPE atlas_media_storage_scan_truncated gauge",
+                      f"atlas_media_storage_scan_truncated {int(usage['truncated'])}"]
+            disk = media.filesystem_usage(state.ctx.settings)
+            if disk is not None:  # unknown (not zero) when the system cannot say
+                lines.append("# TYPE atlas_media_filesystem_bytes gauge")
+                lines += [f'atlas_media_filesystem_bytes{{state="{k}"}} {disk[k]}' for k in ("free", "total")]
+        # the artwork rows come from the database, so they are known whether or not the directory is there
         stats = media.stats(session)
         lines.append("# TYPE atlas_media_artwork gauge")
         lines += [f'atlas_media_artwork{{state="{k}"}} {stats[k]}' for k in ("total", "cached", "failing")]

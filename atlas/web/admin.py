@@ -156,12 +156,12 @@ async def logo_upload(p: Annotated[Ctx, Depends(admin_form)], file: Annotated[Up
         raise HTTPException(400, "The logo must be smaller than 512 KB.")
     s = p.st.ctx.settings
     try:
-        data, ext, _ctype, w, h = media.reencode_upload(data, s)  # metadata stripped (C12 §12.6.2)
+        data, ext, _ctype, w, h = media.reencode_measured("site_logo", data, s)  # metadata stripped (C12 §12.6.2)
     except media.MediaError as exc:
         raise HTTPException(400, f"That is not a usable image: {exc}") from exc
     if max(w, h) > 1024:
         raise HTTPException(400, "The logo may be at most 1024 pixels wide or tall.")
-    digest = media.store(s, data, ext)
+    digest = media.store_measured("site_logo", s, data, ext)
     _set(p, "logo_hash", digest)
     return go("/admin/settings", "saved")
 

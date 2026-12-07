@@ -14,6 +14,7 @@ import ipaddress
 import logging
 import os
 import re
+import shutil
 import socket
 import tempfile
 import threading
@@ -172,6 +173,7 @@ def _request(client: httpx.Client, url: str, settings: Settings, *, user_agent: 
     """Download one image. `follow_hosts`, when given, limits where a redirect may lead (each hop is still checked
     by `check_url`). `agent_hosts`, when given, are the only hosts `user_agent` is sent to; any other hop gets the
     plain versioned User-Agent."""
+    from . import instruments
     from .providers.base import user_agent as default_agent
 
     plain = default_agent()
@@ -195,6 +197,7 @@ def _request(client: httpx.Client, url: str, settings: Settings, *, user_agent: 
         slot = _slot(host, settings)
         if not slot.acquire(timeout=max(0.0, deadline - time.monotonic())):
             raise MediaError("timed out waiting for a download slot", "timeout", deferred=True)
+        received = 0  # decoded body bytes read from this hop, for atlas_media_transfer_bytes_total
         try:
             left = max(0.1, deadline - time.monotonic())
             timeout = httpx.Timeout(min(READ_TIMEOUT, left), connect=min(CONNECT_TIMEOUT, left))
@@ -217,6 +220,7 @@ def _request(client: httpx.Client, url: str, settings: Settings, *, user_agent: 
                 buf = bytearray()
                 for chunk in resp.iter_bytes():  # decoded bytes: a gzip bomb is bounded by the same cap
                     buf += chunk
+                    received += len(chunk)
                     if len(buf) > settings.media_max_bytes:
                         raise MediaError("image too large", "too_large")
                     if time.monotonic() > deadline:
@@ -229,6 +233,8 @@ def _request(client: httpx.Client, url: str, settings: Settings, *, user_agent: 
                 exc, httpx.ConnectError) else "status_5xx") from exc
         finally:
             slot.release()
+            if received:
+                instruments.media_bytes.inc(received, source="origin")
     raise MediaError("too many redirects", "too_many_redirects")
 
 
@@ -463,11 +469,12 @@ def _peer_request(client: httpx.Client, base: str, digest: str, token: str | Non
     """GET `<peer>/api/v2/sync/media/<sha256>`. The peer's address was pinned by the operator, so this exact
     origin is allowed even on a private network (the C12 public-address rule is for provider URLs); no redirects
     are followed, and the body is bounded and must hash to the digest asked for."""
-    from . import wire
+    from . import instruments, wire
 
     headers = {"Accept": "image/*", "User-Agent": "atlas-metadata/2", wire.HEADER: wire.request_header()}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    buf = bytearray()
     try:
         with client.stream("GET", f"{base.rstrip('/')}/api/v2/sync/media/{digest}", headers=headers,
                            timeout=httpx.Timeout(READ_TIMEOUT, connect=CONNECT_TIMEOUT), follow_redirects=False) as resp:
@@ -475,7 +482,6 @@ def _peer_request(client: httpx.Client, base: str, digest: str, token: str | Non
                 raise MediaError(f"peer redirected ({resp.status_code}); not followed", "too_many_redirects")
             if resp.status_code != 200:
                 raise MediaError(f"peer status {resp.status_code}", _status_code(resp.status_code))
-            buf = bytearray()
             for chunk in resp.iter_bytes():
                 buf += chunk
                 if len(buf) > settings.media_max_bytes:
@@ -484,6 +490,9 @@ def _peer_request(client: httpx.Client, base: str, digest: str, token: str | Non
         raise MediaError(f"peer fetch failed: {type(exc).__name__}", "timeout") from exc
     except httpx.HTTPError as exc:
         raise MediaError(f"peer fetch failed: {type(exc).__name__}", "status_5xx") from exc
+    finally:
+        if buf:
+            instruments.media_bytes.inc(len(buf), source="peer")
     if hashlib.sha256(buf).hexdigest() != digest:
         raise MediaError("peer sent bytes that do not match the digest", "bad_image")
     return bytes(buf)
@@ -553,14 +562,17 @@ def _from_peer(session: Session, settings: Settings, art: Artwork, client: httpx
 
 
 def _fetch_measured(kind: str, fetch: Any, settings: Settings) -> tuple[bytes, tuple[str, str, int, int]]:
-    """Download and decode-verify one image, recording `atlas_media_operations_total{operation="fetch"}`."""
+    """Download (`fetch()` returns the bytes) and decode-verify one image, recording
+    `atlas_media_operations_total{operation="fetch"}`. The bytes themselves are counted where they are received
+    (`_request`, `_peer_request`, `_from_group`), so a download that fails or is cut off still shows."""
     from . import instruments as m
 
-    started, outcome = time.monotonic(), "ok"
+    started, outcome = time.monotonic(), "cancelled"  # anything that is not an Exception (an interrupt) stays so
     try:
-        data, source = fetch()
-        m.media_bytes.inc(len(data), source=source)
-        return data, validate_image(data, settings)
+        data = fetch()
+        checked = validate_image(data, settings)
+        outcome = "ok"
+        return data, checked
     except MediaError as exc:
         outcome = "deferred" if exc.deferred else exc.code
         raise
@@ -575,14 +587,64 @@ def _fetch_measured(kind: str, fetch: Any, settings: Settings) -> tuple[bytes, t
 def _store_measured(kind: str, settings: Settings, data: bytes, ext: str) -> str:
     from . import instruments as m
 
-    started, outcome = time.monotonic(), "storage_error"
+    started, outcome = time.monotonic(), "cancelled"
     try:
         digest = store(settings, data, ext)
         outcome = "ok"
         return digest
+    except MediaStorageError:
+        outcome = "storage_error"
+        raise
+    except Exception:
+        outcome = "error"
+        raise
     finally:
         m.media_operations.inc(kind=kind, operation="store", outcome=outcome)
         m.media_duration.observe(time.monotonic() - started, kind=kind, operation="store")
+
+
+def store_measured(kind: str, settings: Settings, data: bytes, ext: str) -> str:
+    """`store`, recorded as `atlas_media_operations_total{operation="store"}` (an upload's write to the cache)."""
+    return _store_measured(kind, settings, data, ext)
+
+
+def reencode_measured(kind: str, data: bytes, settings: Settings) -> tuple[bytes, str, str, int, int]:
+    """`reencode_upload`, recorded as `operation="transform"`: the one transformation Atlas makes (an upload decoded
+    and written again without metadata). There are no thumbnails or resizes."""
+    from . import instruments as m
+
+    started, outcome = time.monotonic(), "cancelled"
+    try:
+        got = reencode_upload(data, settings)
+        outcome = "ok"
+        return got
+    except MediaError as exc:
+        outcome = exc.code
+        raise
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        m.media_operations.inc(kind=kind, operation="transform", outcome=outcome)
+        m.media_duration.observe(time.monotonic() - started, kind=kind, operation="transform")
+
+
+def delete_measured(kind: str, path: Path) -> None:
+    """Remove one stored file (a missing file is not an error), recorded as `operation="delete"`."""
+    from . import instruments as m
+
+    outcome = "cancelled"
+    try:
+        path.unlink(missing_ok=True)
+        outcome = "ok"
+    except OSError:
+        outcome = "storage_error"
+        raise
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        m.media_operations.inc(kind=kind, operation="delete", outcome=outcome)
 
 
 def _from_group(session: Session, settings: Settings, art: Artwork, group_fetch: Any) -> bytes | None:
@@ -599,6 +661,9 @@ def _from_group(session: Session, settings: Settings, art: Artwork, group_fetch:
         return None
     if data is None:
         return None
+    from . import instruments
+
+    instruments.media_bytes.inc(len(data), source="group")
     try:
         validate_image(data, settings)
     except MediaError as exc:
@@ -619,14 +684,14 @@ def cache_one(session: Session, settings: Settings, art: Artwork, client: httpx.
     group_row = (art.fetched_from or "").startswith("group:")
     early = bool(getattr(settings, "group_assist_group_before_origin", False))
 
-    def fetch() -> tuple[bytes, str]:
+    def fetch() -> bytes:
         got = _from_peer(session, settings, art, client)
         if got is not None:
             got_from["source"] = "peer"
-            return got, "peer"
+            return got
         if early and (got := _from_group(session, settings, art, group_fetch)) is not None:
             got_from["source"] = "group"
-            return got, "group"
+            return got
         agent, follow = fetch_options(settings, art.source)
         try:
             got = _request(client, art.url, settings, user_agent=agent, follow_hosts=follow,
@@ -635,11 +700,11 @@ def cache_one(session: Session, settings: Settings, art: Artwork, client: httpx.
             if exc.deferred or early or (fallback := _from_group(session, settings, art, group_fetch)) is None:
                 raise
             got_from["source"] = "group"
-            return fallback, "group"
+            return fallback
         if not group_row:
             art.fetched_from = "origin"
         got_from["source"] = "origin"
-        return got, "origin"
+        return got
 
     try:
         data, (ext, ctype, w, h) = _fetch_measured("artwork", fetch, settings)
@@ -707,8 +772,8 @@ def cache_achievement_icon(settings: Settings, ach: Achievement, which: str, cli
     """Fetch one achievement image ("icon" or "locked_icon") through the same SSRF-safe, validated store."""
     url = getattr(ach, f"{which}_url")
     try:
-        data, (ext, _ctype, _w, _h) = _fetch_measured("achievement_icon",
-                                                      lambda: (_request(client, url, settings), "origin"), settings)
+        data, (ext, _ctype, _w, _h) = _fetch_measured("achievement_icon", lambda: _request(client, url, settings),
+                                                      settings)
         digest = _store_measured("achievement_icon", settings, data, ext)
     except MediaError as exc:
         if exc.deferred:
@@ -859,7 +924,7 @@ def clear_cache(session: Session, settings: Settings) -> int:
             keep.add(digest)  # one delete attempt per file
             found = find_blob(settings, digest)
             if found is not None:
-                found[0].unlink(missing_ok=True)
+                delete_measured("artwork", found[0])
     m.media_evictions.inc(cleared, reason="manual")
     return cleared
 
@@ -883,6 +948,17 @@ def storage_usage(settings: Settings, *, limit: int = 200_000) -> dict[str, Any]
         except OSError:
             continue
     return {"bytes": total, "files": files, "truncated": truncated, "present": True}
+
+
+def filesystem_usage(settings: Settings) -> dict[str, int] | None:
+    """Free and total bytes of the filesystem holding ATLAS_MEDIA_DIR, as the operating system reports them to this
+    process (a container sees its volume; an overlay or a shared volume may include other data). None when the
+    directory is missing or the system cannot say: unknown, never zero."""
+    try:
+        usage = shutil.disk_usage(settings.media_dir)
+    except OSError:
+        return None
+    return {"free": usage.free, "total": usage.total}
 
 
 def describe_state(settings: Settings, art: Any) -> str:
