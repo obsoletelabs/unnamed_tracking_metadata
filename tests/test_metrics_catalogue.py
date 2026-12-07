@@ -132,6 +132,32 @@ def test_values_outside_the_allowlist_fold_into_other_and_never_create_series(re
     assert fam.value(operation="nope", outcome="nope") == len(hostile)
 
 
+def _literal_names(call: str) -> set[str]:
+    """First string argument of every `background.<call>(...)` in the application code, read from the source."""
+    import ast
+
+    found: set[str] = set()
+    for path in (ROOT / "atlas").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == call
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "background"):
+                args = node.args[1:2] if call == "wait" else node.args[:1]
+                found |= {a.value for a in args if isinstance(a, ast.Constant) and isinstance(a.value, str)}
+    return found
+
+
+def test_every_background_operation_and_loop_in_the_code_is_in_its_allowlist_and_documented():
+    """#75: a task wrapped in `background.operation(...)` outside the allowlist silently folds into `other`, so the
+    task's failures and run time would be unreadable. A new task must be added to the allowlist and the guide."""
+    operations = _literal_names("operation") | _literal_names("skipped")
+    loops = _literal_names("wait")
+    assert operations and loops  # the scan found the call sites
+    assert operations <= set(instruments.BACKGROUND_OPERATIONS), operations - set(instruments.BACKGROUND_OPERATIONS)
+    assert loops <= set(instruments.BACKGROUND_LOOPS), loops - set(instruments.BACKGROUND_LOOPS)
+    for name in instruments.BACKGROUND_OPERATIONS:
+        assert name in DOC, f"background operation {name} is not documented in docs/guide/observability.md"
+
+
 def test_the_provider_label_is_capped_and_rejects_unsafe_values(recording):
     fam = instruments.provider_cache
     for i in range(instruments.PROVIDER_CAP + 10):

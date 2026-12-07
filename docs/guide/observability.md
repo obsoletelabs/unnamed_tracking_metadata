@@ -359,7 +359,7 @@ catalogue): see the pull request that added it for the numbers on a given machin
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `atlas_background_operations_total` | counter | `operation` = `housekeeping price_purge decision_prune retired_purge media_cache mail_delivery mail_purge backup sync_round scheduled_introduce group_round link_round`, `outcome` = `ok error skipped` | Runs of each task in this process. `skipped`: `backup` not due yet, `media_cache` with caching off |
+| `atlas_background_operations_total` | counter | `operation` = `housekeeping price_purge decision_prune retired_purge media_cache mail_delivery mail_purge backup sync_round scheduled_introduce group_round link_round scope_projection upgrade_step`, `outcome` = `ok error skipped` | Runs of each task in this process. `skipped`: `backup` not due yet, `media_cache` with caching off. `scope_projection` runs inside `housekeeping`, so its time is part of that run too. `upgrade_step` (the next batch of the upgrade journal) is its own run at the start of each sync pass, before `scheduled_introduce` and `sync_round` |
 | `atlas_background_operation_duration_seconds` | histogram (s) | `operation` | Run time. Buckets 0.05 … 900 |
 | `atlas_background_schedule_delay_seconds` | histogram (s) | `loop` = `housekeeping media_cache mail backup sync link` | How much later than planned a loop woke up (thread and CPU contention). The owner-group loop wakes on events and is not measured |
 | `atlas_mail_deliveries_total` | counter | `outcome` = `sent failed`, `class` = `none transient permanent auth connection protocol invalid` | SMTP attempts. Retries are separate attempts; `atlas_outbox_messages` stays the durable state |
