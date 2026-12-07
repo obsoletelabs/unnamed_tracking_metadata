@@ -117,6 +117,7 @@ def queue(session: Session, settings: Any, node_id: str, cid: str, ids: dict[str
                 {"ns": namespace, "id": external_id, "cid": cid, "node": node_id,
                  "at": datetime.now(UTC).isoformat()}, sort_keys=True)))
             out["queued"] += 1
+    _count_queued(out)
     if out["invalid"]:
         row = session.get(NodeState, INVALID)
         count = int(row.value) if row is not None and row.value.isdigit() else 0
@@ -126,6 +127,28 @@ def queue(session: Session, settings: Any, node_id: str, cid: str, ids: dict[str
             row.value = str(count + out["invalid"])
     session.flush()
     return out
+
+
+def _count_queued(out: dict[str, int]) -> None:
+    """#72: `queued` jobs added, and `skipped` ids that were not (claimed by another record, invalid, or a provider this
+    node does not run). Counted as the job is queued, not when the page commits: a page retried after a rollback is
+    counted again."""
+    from . import instruments
+
+    skipped = out["claimed"] + out["invalid"] + out["unsupported"]
+    if out["queued"]:
+        instruments.enrichment.inc(out["queued"], operation="follower_enrich", outcome="queued")
+    if skipped:
+        instruments.enrichment.inc(skipped, operation="follower_enrich", outcome="skipped")
+
+
+def _tally(out: dict[str, int], key: str) -> None:
+    """One pass over a job ended as `key` (`fetched` is exported as `completed`). `deferred` and `failed` leave the job
+    queued, so one job is counted once per pass that ended that way."""
+    from . import instruments
+
+    out[key] += 1
+    instruments.enrichment.inc(operation="follower_enrich", outcome="completed" if key == "fetched" else key)
 
 
 def pending(session: Session) -> list[tuple[str, dict[str, Any]]]:
@@ -192,11 +215,11 @@ def run(maker: sessionmaker[Session], st: Any, *, limit: int = RUN_LIMIT, now: d
                     or not _free_for(session, namespace, external_id, cid):
                 session.delete(row)
                 session.commit()
-                out["dropped"] += 1
+                _tally(out, "dropped")
                 continue
             if not _take(session, settings, node, now):
                 session.commit()
-                out["deferred"] += 1
+                _tally(out, "deferred")
                 continue
             # the allowance taken stays taken; commit it now so the write lock is not held while the provider is
             # fetched (Open Library's pacer may wait several seconds before each request; review of #139)
@@ -208,14 +231,14 @@ def run(maker: sessionmaker[Session], st: Any, *, limit: int = RUN_LIMIT, now: d
                                                   force_canonical=service.follow(session, cid))
             except ProviderError as exc:
                 log.info("enrich %s from %s:%s failed: %s (kept queued)", cid, namespace, external_id, exc)
-                out["failed"] += 1
+                _tally(out, "failed")
                 session.commit()  # the allowance taken stays taken
                 continue
             except service.AtlasError as exc:
                 log.info("enrich %s from %s:%s: %s (dropped)", cid, namespace, external_id, exc)
-                out["dropped"] += 1
+                _tally(out, "dropped")
             else:
-                out["fetched"] += 1
+                _tally(out, "fetched")
             session.delete(row)
             session.commit()
     return out

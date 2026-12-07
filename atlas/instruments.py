@@ -103,9 +103,15 @@ federation_verification = REGISTRY.counter(
     "Pages refused before anything was applied, by class", {"reason": VERIFICATION_REASONS})
 
 # ---- catalogue enrichment (#72) -----------------------------------------------------------------------------
+ENRICHMENT_OPERATIONS = ("provider_import", "follower_enrich")
+#: `provider_import` ends in created / matched / review / unchanged / not_found / failed. `follower_enrich` (the
+#: C13 §5.1 job queue, off unless ATLAS_SYNC_ENRICH_FROM_OWN_PROVIDERS) ends in queued / skipped (queued: a job was
+#: added; skipped: a store id was not queued) and, per job run, completed / failed / dropped / deferred.
+ENRICHMENT_OUTCOMES = ("created", "matched", "review", "unchanged", "not_found", "failed", "queued", "skipped",
+                       "completed", "dropped", "deferred")
 enrichment = REGISTRY.counter(
-    "atlas_enrichment_operations_total", "Catalogue enrichment runs by operation and outcome",
-    {"operation": ("provider_import",), "outcome": ("created", "matched", "review", "not_found", "failed")})
+    "atlas_enrichment_operations_total", "Catalogue enrichment by operation and outcome",
+    {"operation": ENRICHMENT_OPERATIONS, "outcome": ENRICHMENT_OUTCOMES})
 #: CONTRACT-C15 §2.5: an edition ISBN dropped because its check digit (or its length) is wrong. It is never guessed.
 book_isbn_rejected = REGISTRY.counter(
     "atlas_book_isbn_rejected_total", "Book edition ISBNs dropped as invalid (bad check digit or length), by field",

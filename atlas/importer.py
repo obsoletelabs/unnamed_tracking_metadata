@@ -24,6 +24,8 @@ class Imported:
     review: bool
     artwork: int
     achievements: int
+    #: The ingest status of the provider's payload: created | updated | stale | unchanged (C11 §11.9.1).
+    status: str = ""
 
 
 def import_from_provider(st: AppState, session: Session, provider: str, external_id: str, *,
@@ -43,7 +45,8 @@ def import_from_provider(st: AppState, session: Session, provider: str, external
     try:
         with client_changes.cause(session, "provider"):
             got = _import(st, session, provider, external_id, force_canonical)
-        outcome = "review" if got.review else "created" if got.method == "none" else "matched"
+        outcome = "review" if got.review else "created" if got.method == "none" \
+            else "unchanged" if got.status in ("unchanged", "stale") else "matched"
         return got
     except service.AtlasError as exc:
         outcome = "not_found" if exc.code == "not_found" else "failed"
@@ -81,7 +84,7 @@ def _import(st: AppState, session: Session, provider: str, external_id: str,
         except ProviderError:
             items = []
         if items is None:
-            return Imported(row, res.method, res.confidence, res.review, art, ach)
+            return Imported(row, res.method, res.confidence, res.review, art, ach, res.status)
         today = datetime.now(UTC).date()
         if items:  # a provider's percentages were measured when fetched (C12 §12.1.6)
             facets.set_achievements(session, st.ctx, row.id, provider, items, measured_at=today)
@@ -93,7 +96,7 @@ def _import(st: AppState, session: Session, provider: str, external_id: str,
                 stats = {}
             if stats:
                 facets.store_stats(session, row.id, provider, stats, as_of=today)
-    return Imported(row, res.method, res.confidence, res.review, art, ach)
+    return Imported(row, res.method, res.confidence, res.review, art, ach, res.status)
 
 
 def _keep_alias(session: Session, source, provider: str, requested: str, answered: str, row: Canonical,
