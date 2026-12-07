@@ -51,7 +51,7 @@ These were reported against running nodes and have no written acceptance criteri
 
 | Issue | State |
 | --- | --- |
-| #163 a pull from an unpinned origin writes `sync_*` node-state rows | Fix is PR #165 (`_note_info` moves after the pin check). Open and not merged when checked (head `f524cfd`); its CI test job was cancelled once at the 60 minute limit. Issue open. |
+| #163 a pull from an unpinned origin writes `sync_*` node-state rows | Fixed by PR #165: `_note_info` moves after the pin check, so an unpinned origin is refused before any `sync_*` row is written (test: `test_an_unpinned_origin_leaves_node_state_untouched_but_a_pinned_one_keeps_its_info_hints`, which failed before the fix). Its CI `test` job was cancelled once at the 60 minute limit and passed on its one re-run; #172 raised that limit to 90 minutes. Issue closed. Also merged since: #170 (admin logo upload answers 503 when the media directory cannot be written) and #173 (the upgrade journal open is retried on lock contention). |
 
 Test and build fixes merged since #149 that closed no issue: #154 and #158 (timing races and background writers in tests), #155 (excludes `opentelemetry-api` 1.46.0, which broke the wheel smoke test with fastapi 0.165.1), #164 (the sync startup replay is retried with 2, 5, 10 and 20 s waits when the database is locked; before, one lock timeout skipped the replay until the next restart). Who held the write lock for more than 5 s on the CI runners was not established (#158, #164).
 
