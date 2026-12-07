@@ -220,11 +220,11 @@ async def _store_upload(p: Page, upload: Any) -> tuple[str | None, str | None]:
     if len(data) > s.media_max_bytes:
         return None, f"The image may be at most {s.media_max_bytes // 1024 // 1024} MB."
     try:
-        data, ext, _ctype, _w, _h = images.reencode_upload(data, s)  # metadata stripped (C12 §12.6.2)
-        images.store(s, data, ext)
+        data, ext, _ctype, _w, _h = images.reencode_measured("achievement_icon", data, s)  # metadata stripped (C12 §12.6.2)
+        images.store_measured("achievement_icon", s, data, ext)
     except images.MediaError as exc:
         return None, f"That is not a usable image: {exc}."
-    except OSError:
+    except (OSError, images.MediaStorageError):
         return None, "This node cannot store images right now; the administrator should check ATLAS_MEDIA_DIR."
     return _media_base(p) + hashlib.sha256(data).hexdigest(), None
 

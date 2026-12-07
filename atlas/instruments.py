@@ -118,19 +118,25 @@ book_isbn_rejected = REGISTRY.counter(
     {"field": ("isbn_13", "isbn_10")})
 
 # ---- media (#73) --------------------------------------------------------------------------------------------
-MEDIA_KINDS = ("artwork", "achievement_icon")
-MEDIA_OUTCOMES = ("ok", "deferred", "storage_error", "error", *MEDIA_ERRORS)
+#: `site_logo` is the operator's uploaded logo; `artwork` and `achievement_icon` are the cached and uploaded images.
+MEDIA_KINDS = ("artwork", "achievement_icon", "site_logo")
+#: `cancelled`: the work was interrupted by something that is not an error (KeyboardInterrupt, SystemExit, an
+#: asyncio cancellation); it says nothing about the image or the origin.
+MEDIA_OUTCOMES = ("ok", "deferred", "storage_error", "error", "cancelled", *MEDIA_ERRORS)
+MEDIA_OPERATIONS = ("fetch", "store", "transform", "delete")
 media_operations = REGISTRY.counter(
     "atlas_media_operations_total",
-    "Image cache work: fetch (download and validate) and store (write to ATLAS_MEDIA_DIR); outcome is `ok`, "
-    "`deferred` (this node's per-host limit said not now), `storage_error`, `error` (an unexpected exception) or "
-    "a C12 media_error code",
-    {"kind": MEDIA_KINDS, "operation": ("fetch", "store"), "outcome": MEDIA_OUTCOMES})
+    "Image work: fetch (download and validate), store (write to ATLAS_MEDIA_DIR), transform (re-encode an upload "
+    "without metadata) and delete (remove a file); outcome is `ok`, `deferred` (this node's per-host limit said not "
+    "now), `storage_error`, `error` (an unexpected exception), `cancelled` or a C12 media_error code",
+    {"kind": MEDIA_KINDS, "operation": MEDIA_OPERATIONS, "outcome": MEDIA_OUTCOMES})
 media_duration = REGISTRY.histogram(
-    "atlas_media_operation_duration_seconds", "Image fetch and store duration",
-    {"kind": MEDIA_KINDS, "operation": ("fetch", "store")}, SLOW_BUCKETS)
+    "atlas_media_operation_duration_seconds", "Image fetch, store and transform duration (a delete is not timed)",
+    {"kind": MEDIA_KINDS, "operation": ("fetch", "store", "transform")}, SLOW_BUCKETS)
 media_bytes = REGISTRY.counter(
-    "atlas_media_transfer_bytes_total", "Image bytes downloaded (validated or not), by where they came from",
+    "atlas_media_transfer_bytes_total",
+    "Image bytes received from where they came from, counted after content decoding (not wire bytes) and whether or "
+    "not the download then passed validation; a download stopped at the size cap counts what was read",
     {"source": ("origin", "peer", "group")})
 media_cache = REGISTRY.counter(
     "atlas_media_cache_requests_total",

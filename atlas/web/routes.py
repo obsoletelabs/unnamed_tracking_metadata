@@ -1133,13 +1133,13 @@ async def upload_artwork(cid: str, p: Annotated[Page, Depends(user_form)], file:
         raise HTTPException(400, f"Images may be at most {s.media_max_bytes // 1024 // 1024} MB.")
     try:
         # decoded and written again without EXIF/XMP/ICC metadata (C12 §12.6.2, H41)
-        data, ext, _ctype, w, h = images.reencode_upload(data, s)
+        data, ext, _ctype, w, h = images.reencode_measured("artwork", data, s)
         digest = hashlib.sha256(data).hexdigest()
         already_stored = images.find_blob(s, digest) is not None
-        images.store(s, data, ext)
+        images.store_measured("artwork", s, data, ext)
     except images.MediaError as exc:
         raise HTTPException(400, f"That is not a usable image: {exc}") from exc
-    except OSError as exc:
+    except (OSError, images.MediaStorageError) as exc:  # `store` reports a failed write as MediaStorageError
         raise HTTPException(503, "This node cannot store images right now; the administrator should check "
                             "ATLAS_MEDIA_DIR.") from exc
     url = s.public_url.rstrip("/") + "/media/" + digest
@@ -1150,7 +1150,7 @@ async def upload_artwork(cid: str, p: Annotated[Page, Depends(user_form)], file:
         if not already_stored:  # a refused proposal (limits, unverified email...) must not leave a file behind
             found = images.find_blob(s, digest)
             if found is not None:
-                found[0].unlink(missing_ok=True)
+                images.delete_measured("artwork", found[0])
         raise HTTPException(400, str(exc)) from exc
     return go(f"/game/{g.id}", "applied" if pr.auto_applied else "proposed")
 

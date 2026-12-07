@@ -428,10 +428,10 @@ def test_media_fetch_and_store_outcomes(tmp_path):
     buffer = BytesIO()
     Image.new("RGB", (64, 64), (200, 30, 30)).save(buffer, "PNG")
     png = buffer.getvalue()
-    data, (ext, *_rest) = media._fetch_measured("artwork", lambda: (png, "origin"), settings)
+    data, (ext, *_rest) = media._fetch_measured("artwork", lambda: png, settings)
     media._store_measured("artwork", settings, data, ext)
     with pytest.raises(media.MediaError):
-        media._fetch_measured("artwork", lambda: (b"not an image", "peer"), settings)
+        media._fetch_measured("artwork", lambda: b"not an image", settings)
 
     def later():
         raise media.MediaError("busy", "fetch_failed", deferred=True)
@@ -442,8 +442,7 @@ def test_media_fetch_and_store_outcomes(tmp_path):
     assert ops[("artwork", "fetch", "ok")] == 1 and ops[("artwork", "store", "ok")] == 1
     assert ops[("achievement_icon", "fetch", "deferred")] == 1
     assert sum(v for (k, o, outcome), v in ops.items() if outcome not in ("ok", "deferred")) == 1
-    assert count(instruments.media_bytes, source="origin") == len(png)
-    assert count(instruments.media_bytes, source="peer") == len(b"not an image")
+    assert series(instruments.media_bytes) == {}  # bytes are counted where they are received, not by the wrapper
 
     broken = build_settings(media_dir=str(tmp_path / "file-not-dir"))
     (tmp_path / "file-not-dir").write_text("x")
