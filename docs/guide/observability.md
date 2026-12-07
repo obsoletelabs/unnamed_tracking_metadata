@@ -771,7 +771,7 @@ sum(rate(atlas_federation_received_bytes_total[15m]))
 sum(rate(atlas_federation_batches_total{outcome=~"timeout|transport_error|http_error"}[15m])) / sum(rate(atlas_federation_batches_total[15m]))
 sum(rate(atlas_federation_entries_total{result="duplicate"}[1h])) / sum(rate(atlas_federation_entries_total{result="received"}[1h]))
 max by (node_id) (atlas_sync_open_failures)
-max by (node_id) (atlas_sync_upstream_head{head="observed"} - on (node_id) atlas_sync_upstream_head{head="applied"})
+max by (node_id) (atlas_sync_upstream_head{head="observed"} - ignoring (head) atlas_sync_upstream_head{head="applied"})
 
 # Providers: lookups by outcome, p95 (lookup, then single attempt), timeout share, cache hit ratio, calls held back, quota left
 sum by (provider, outcome) (rate(atlas_provider_calls_total[15m]))
@@ -840,6 +840,12 @@ sum by (operation) (rate(atlas_auth_rate_limit_decisions_total{decision="limited
 `atlas_mail_oldest_pending_timestamp_seconds` is absent when nothing is waiting, so `time() - max(...)` returns no
 data (not zero) for an empty queue, and the mail alert below fires only while something is pending.
 
+A counter that does not exist until its first event cannot be seen rising by that first event: `increase()` of a series that
+appears at 1 is 0 (checked on Prometheus 2.45.3). The `increase(...) > 0` rules below (`AtlasFederationRefusingPages`,
+`AtlasMediaStorageFailing`) therefore need a second event in the window, and `AtlasBackgroundTaskFailing` (`>= 3`) a
+fourth. A refused pull is retried every sync interval, so `AtlasFederationRefusingPages` fires on the next one. For a
+one-off event read the counter itself (`atlas_federation_verification_failures_total > 0`).
+
 ```yaml
 groups:
   - name: atlas-operations
@@ -849,7 +855,9 @@ groups:
         annotations:
           description: "Signed pages were refused ({{ $labels.reason }}). Check the peer's pinned key and history before trusting it again."
       - alert: AtlasFederationNotPulling
-        expr: (sum by (instance) (rate(atlas_federation_batches_total{outcome=~"ok|empty"}[30m])) == 0) and on (instance) (sum by (instance) (rate(atlas_federation_batches_total[30m])) > 0)
+        # pulls were made and none succeeded. `unless`, not `== 0`: after a restart a peer that is down from the start has
+        # only failure series (`ok` and `empty` do not exist until the first success), and `sum(...) == 0` of nothing is nothing
+        expr: (sum by (instance) (rate(atlas_federation_batches_total[30m])) > 0) unless on (instance) (sum by (instance) (rate(atlas_federation_batches_total{outcome=~"ok|empty"}[30m])) > 0)
         for: 30m
       - alert: AtlasProviderFailing
         expr: sum by (instance, provider) (rate(atlas_provider_calls_total{outcome=~"error|timeout|unavailable"}[15m])) / sum by (instance, provider) (rate(atlas_provider_calls_total{outcome!="cancelled"}[15m])) > 0.2
