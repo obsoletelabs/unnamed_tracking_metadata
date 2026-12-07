@@ -13,6 +13,7 @@ import pytest
 
 from atlas import instruments, metrics
 from atlas.metrics import OTHER, REGISTRY, Family
+from tools.promql_live_check import extract
 
 ROOT = Path(__file__).resolve().parents[1]
 DOC = (ROOT / "docs" / "guide" / "observability.md").read_text(encoding="utf-8")
@@ -84,6 +85,31 @@ def test_every_atlas_series_in_the_guides_queries_alerts_and_dashboards_exists()
     missing = sorted(n for n in used if n not in known)
     assert not missing, missing
     assert {"atlas_database_connection_wait_seconds_bucket", "atlas_search_duration_seconds_bucket"} <= used
+
+
+def guide_expressions() -> dict[str, str]:
+    items, rule_files = extract(DOC)
+    assert len(rule_files) == 2
+    assert len([1 for kind, _, _ in items if kind == "alert"]) == len(re.findall(r"- alert: ", DOC))  # none skipped
+    return {name or expr: expr for kind, name, expr in items if kind in ("alert", "query")}
+
+
+def test_expressions_that_run_on_replicas_never_match_one_to_one_on_a_label_the_replicas_share():
+    """Found by running the guide against Prometheus 2.45.3: two replicas of one node report the same `node_id`, so
+    `observed - on (node_id) applied` failed with "found duplicate series for the match group". Matching on every label
+    except `head` pairs the series of each instance; the `max by (node_id)` goes around the difference."""
+    lag = [e for e in guide_expressions().values() if "atlas_sync_upstream_head" in e and 'head="observed"' in e]
+    assert lag and all("- ignoring (head) " in e and "on (node_id)" not in e for e in lag), lag
+
+
+def test_no_alert_equals_zero_for_a_counter_that_has_no_series_until_its_first_event():
+    """`sum(rate(c{outcome="ok"}[30m])) == 0` is *no data*, not 0, on a process that only ever failed (a peer that is
+    down from the start): such an alert never fires. Compare the failures with the successes using `unless`."""
+    exprs = guide_expressions()
+    for name, expr in exprs.items():
+        if name.startswith("Atlas"):
+            assert not re.search(r"\b(?:rate|increase)\(atlas_\w+_total\b[^=]*==\s*0\b", expr), name
+    assert " unless on (instance) " in exprs["AtlasFederationNotPulling"]
 
 
 def test_the_dashboards_in_the_guide_are_valid_json():
